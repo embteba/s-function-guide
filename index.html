@@ -1,0 +1,2605 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>C で手書きする Simulink S-Function 入門</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Ubuntu+Sans:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&family=Ubuntu+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./design-system/document.css">
+<script src="./design-system/math-copy.js"></script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/languages/matlab.min.js"></script>
+<script>document.addEventListener("DOMContentLoaded", () => hljs.highlightAll());</script>
+</head>
+<body>
+<div class="mb-page">
+
+<div class="mb-hero">
+
+<header class="mb-header">
+  <div>
+    <h1>C で手書きする Simulink S-Function 入門</h1>
+    <p class="mb-meta-line">C MEX S-Function（Level 2）／ S-Function Builder を使わない書き方／ MathWorks ドキュメント R2026b に基づく／ 2026-12-18</p>
+  </div>
+</header>
+
+<p class="mb-lede">
+S-Function は、Simulink のブロックの中身を自分のプログラムで書く仕組みである。
+この資料は、S-Function を知らない人が C のソースを一から手で書けるようになるまでを、図を中心に説明する。
+</p>
+
+<nav class="mb-toc">
+  <ol>
+    <li><a href="#overview">S-Function とは</a></li>
+    <li><a href="#model">ブロックを 3 つの式で見る</a></li>
+    <li><a href="#build">ビルドして動かす</a></li>
+    <li><a href="#anatomy">ソースファイルの骨格</a></li>
+    <li><a href="#simstruct">SimStruct：エンジンとの窓口</a></li>
+    <li><a href="#lifecycle">起動・初期化・実行・終了</a></li>
+    <li><a href="#sizes">mdlInitializeSizes：ブロックの設計図</a></li>
+    <li><a href="#ports">入出力ポート</a></li>
+    <li><a href="#sampletime">サンプル時間と時刻</a></li>
+    <li><a href="#states">状態：連続と離散</a></li>
+    <li><a href="#params">パラメータ</a></li>
+    <li><a href="#work">ワークベクトル</a></li>
+    <li><a href="#zc">ゼロクロッシングとモード</a></li>
+    <li><a href="#errors">エラー処理とオプション</a></li>
+    <li><a href="#examples">実例：4 つの S-Function</a></li>
+    <li><a href="#debug">デバッグと落とし穴</a></li>
+    <li><a href="#reference">一覧：コールバックとマクロ</a></li>
+    <li><a href="#codegen">補足：コード生成との関係と検証範囲</a></li>
+    <li><a href="#sources">出典</a></li>
+  </ol>
+</nav>
+
+<div class="mb-summary">
+  <ul>
+    <li>S-Function は、Simulink エンジンが決まった順番で呼び出す C 関数の集まりである。<code>mex</code> で MEX ファイルにし、S-Function ブロックに名前を入れて使う</li>
+    <li>書く必要があるのは、<em>エンジンに呼ばれる関数（コールバック）</em>だけである。<code>main</code> もループも書かない</li>
+    <li>必須のコールバックは 4 つ（<code>mdlInitializeSizes</code>、<code>mdlInitializeSampleTimes</code>、<code>mdlOutputs</code>、<code>mdlTerminate</code>）。それ以外は <code>#define MDL_…</code> で追加する</li>
+    <li>エンジンとのやり取りは、すべて引数 <code>SimStruct *S</code> と <code>ss</code> で始まるマクロを通す</li>
+    <li>状態や確保したメモリは <code>static</code> 変数に置かず、ブロックごとのワークベクトルに置く</li>
+  </ul>
+</div>
+
+</div><!-- /.mb-hero -->
+
+<div class="mb-wrap">
+<main class="mb-main">
+
+<!-- ============================================================ -->
+<h2 id="overview">S-Function とは</h2>
+
+<p>
+S-Function（system function の略）は、ブロックの振る舞いをプログラムで記述したものである。
+C で書いた場合は <code>mex</code> コマンドで MEX ファイル（MATLAB が実行時に読み込むコンパイル済みプログラム）にし、モデルの S-Function ブロックから呼び出す。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 400" width="880" role="img" aria-label="S-Function ブロック、MEX ファイル、Simulink エンジンの関係">
+      <defs><marker id="f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="40" y="35" width="120" height="50"/>
+        <rect x="330" y="25" width="220" height="70" stroke-width="3"/>
+        <rect x="720" y="35" width="120" height="50"/>
+        <line x1="160" y1="60" x2="328" y2="60" marker-end="url(#f1-ah)"/>
+        <line x1="550" y1="60" x2="718" y2="60" marker-end="url(#f1-ah)"/>
+        <line x1="330" y1="95" x2="250" y2="150" stroke-dasharray="6 5" stroke-width="1.5"/>
+        <line x1="550" y1="95" x2="630" y2="150" stroke-dasharray="6 5" stroke-width="1.5"/>
+        <rect x="250" y="150" width="380" height="235" stroke-width="3"/>
+        <rect x="290" y="208" width="300" height="34"/>
+        <rect x="290" y="250" width="300" height="34"/>
+        <rect x="290" y="292" width="300" height="34"/>
+        <rect x="290" y="334" width="300" height="34"/>
+        <rect x="20" y="215" width="150" height="100"/>
+        <line x1="170" y1="265" x2="248" y2="265" marker-end="url(#f1-ah)"/>
+        <rect x="720" y="200" width="140" height="170" fill="#111110"/>
+        <line x1="720" y1="225" x2="592" y2="225" marker-end="url(#f1-ah)"/>
+        <line x1="720" y1="267" x2="592" y2="267" marker-end="url(#f1-ah)"/>
+        <line x1="720" y1="309" x2="592" y2="309" marker-end="url(#f1-ah)"/>
+        <line x1="720" y1="351" x2="592" y2="351" marker-end="url(#f1-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="40" y="20" text-anchor="start" font-size="13">Simulink モデル</text>
+        <text x="100" y="65">Sine Wave</text>
+        <text x="780" y="65">Scope</text>
+        <text x="245" y="50">u</text>
+        <text x="635" y="50">y</text>
+        <text x="440" y="54" font-weight="700" font-size="15">S-Function</text>
+        <text x="440" y="200" font-size="12.5">MEX ファイル（コンパイル済みの関数の集まり）</text>
+        <text x="95" y="270">C ソース</text>
+        <text x="95" y="294" font-weight="700">あなたが書く</text>
+        <text x="656" y="214" font-size="12.5">呼び出す</text>
+        <text x="790" y="278" fill="#ffffff" font-weight="700">Simulink</text>
+        <text x="790" y="302" fill="#ffffff" font-weight="700">エンジン</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="440" y="80">timestwo</text>
+        <text x="440" y="178" font-size="15" font-weight="700">timestwo.mexw64</text>
+        <text x="95" y="245">timestwo.c</text>
+        <text x="209" y="255">mex</text>
+        <text x="440" y="230">mdlInitializeSizes</text>
+        <text x="440" y="272">mdlInitializeSampleTimes</text>
+        <text x="440" y="314">mdlOutputs</text>
+        <text x="440" y="356">mdlTerminate</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.1 S-Function ブロックの中身は MEX ファイル内の C 関数である。エンジンがそれらを呼び出してブロックが動く（例の名前 timestwo は MathWorks の基本例に合わせた）</figcaption>
+</figure>
+
+<ul>
+  <li>この資料が扱うのは C MEX S-Function（Level 2）だけである。MATLAB 言語で書く Level-2 MATLAB S-Function は別の仕組みで、使うブロックも異なる</li>
+  <li>S-Function Builder は、この C ソースを GUI から生成する道具である。この資料では使わず、すべて手で書く</li>
+  <li>MATLAB パス上に同じ名前の MEX ファイルと MATLAB ファイルがあると、S-Function ブロックは MEX ファイルを使う</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="model">ブロックを 3 つの式で見る</h2>
+
+<p>
+Simulink は、どのブロックも入力 $\boldsymbol{u}$、状態 $\boldsymbol{x}$、出力 $\boldsymbol{y}$ の関係として扱う。
+S-Function では、その関係を 3 つの式に分け、それぞれを別のコールバックに書く。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 320" width="880" role="img" aria-label="時刻・状態・入力から 3 つのコールバックが出力・微分・次の離散状態を作る">
+      <defs><marker id="f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="30" y="40" width="130" height="230"/>
+        <rect x="260" y="40" width="230" height="56" stroke-width="3"/>
+        <rect x="260" y="122" width="230" height="56"/>
+        <rect x="260" y="204" width="230" height="56"/>
+        <rect x="600" y="40" width="250" height="56"/>
+        <rect x="600" y="122" width="250" height="56"/>
+        <rect x="600" y="204" width="250" height="56"/>
+        <line x1="160" y1="68" x2="258" y2="68" marker-end="url(#f2-ah)"/>
+        <line x1="160" y1="150" x2="258" y2="150" marker-end="url(#f2-ah)"/>
+        <line x1="160" y1="232" x2="258" y2="232" marker-end="url(#f2-ah)"/>
+        <line x1="490" y1="68" x2="598" y2="68" marker-end="url(#f2-ah)"/>
+        <line x1="490" y1="150" x2="598" y2="150" marker-end="url(#f2-ah)"/>
+        <line x1="490" y1="232" x2="598" y2="232" marker-end="url(#f2-ah)"/>
+        <path d="M850 150 H868 V292 H95 V272" stroke-dasharray="6 5" marker-end="url(#f2-ah)"/>
+        <line x1="850" y1="232" x2="868" y2="232" stroke-dasharray="6 5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="15" fill="#111110" text-anchor="middle">
+        <text x="95" y="96">t　時刻</text>
+        <text x="95" y="161">x　状態</text>
+        <text x="95" y="226">u　入力</text>
+        <text x="725" y="64" font-weight="700">y を書く</text>
+        <text x="725" y="85" font-size="13">出力ポートへ</text>
+        <text x="725" y="146" font-weight="700">dx<tspan baseline-shift="sub" font-size="11">c</tspan>/dt を書く</text>
+        <text x="725" y="167" font-size="13">ソルバーが積分して x<tspan baseline-shift="sub" font-size="10">c</tspan> を進める</text>
+        <text x="725" y="228" font-weight="700">x<tspan baseline-shift="sub" font-size="11">d</tspan>(k+1) を書く</text>
+        <text x="725" y="249" font-size="13">次のサンプル時刻の x<tspan baseline-shift="sub" font-size="10">d</tspan> になる</text>
+        <text x="480" y="312" font-size="13">どちらも次の計算で状態 x として使われる</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="16" fill="#111110" text-anchor="middle" font-weight="700">
+        <text x="375" y="74">mdlOutputs</text>
+        <text x="375" y="156">mdlDerivatives</text>
+        <text x="375" y="238">mdlUpdate</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.2 1 つのブロックを 3 つの計算に分ける。太枠の mdlOutputs だけが必須で、状態がなければ他の 2 つは書かない</figcaption>
+</figure>
+
+<div class="mb-grid-3">
+  <div class="mb-card">
+    <div class="mb-card-title"><code>mdlOutputs</code></div>
+    <p>出力：$\boldsymbol{y} = f_0(t, \boldsymbol{x}, \boldsymbol{u})$</p>
+  </div>
+  <div class="mb-card">
+    <div class="mb-card-title"><code>mdlDerivatives</code></div>
+    <p>微分：$\dot{\boldsymbol{x}}_c = f_d(t, \boldsymbol{x}, \boldsymbol{u})$</p>
+  </div>
+  <div class="mb-card">
+    <div class="mb-card-title"><code>mdlUpdate</code></div>
+    <p>更新：$\boldsymbol{x}_{d,k+1} = f_u(t, \boldsymbol{x}_c, \boldsymbol{x}_{d,k}, \boldsymbol{u})$</p>
+  </div>
+</div>
+
+<p>
+ここで $\boldsymbol{x} = [\boldsymbol{x}_c; \boldsymbol{x}_d]$ である。$\boldsymbol{x}_c$ は連続状態、$\boldsymbol{x}_d$ は離散状態を表す。
+式の形は MathWorks の「What Is an S-Function?」に従った。
+</p>
+
+<!-- ============================================================ -->
+<h2 id="build">ビルドして動かす</h2>
+
+<p>手順は 4 つである。</p>
+
+<ol>
+  <li>C コンパイラを MATLAB に登録する（最初の 1 回だけ）</li>
+  <li>C ソースを書く（次節の骨格から始める）</li>
+  <li><code>mex</code> でビルドし、MEX ファイルを作る</li>
+  <li>モデルに S-Function ブロック（ライブラリ「User-Defined Functions」）を置き、ダイアログに名前を入れる</li>
+</ol>
+
+<pre><code class="language-matlab">mex -setup C          % 1. choose a C compiler (first time only)
+mex sfun_gain.c       % 3. creates sfun_gain.&lt;mexext&gt;
+mexext                % shows the MEX extension of this platform</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">プラットフォーム</th><th>MEX ファイルの拡張子</th></tr>
+  <tr><td class="mb-rowlabel">Windows</td><td><code>.mexw64</code></td></tr>
+  <tr><td class="mb-rowlabel">Linux</td><td><code>.mexa64</code></td></tr>
+  <tr><td class="mb-rowlabel">macOS（Apple シリコン）</td><td><code>.mexmaca64</code></td></tr>
+</table>
+
+<p>
+R2026a 以降、<code>mexext</code> は Intel Mac 用の <code>.mexmaci64</code> を返さない（MATLAB が Intel Mac で動かなくなったため）。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 250" width="880" role="img" aria-label="S-Function ブロックのパラメータダイアログの 3 つの欄">
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="20" y="20" width="470" height="215" stroke-width="3"/>
+        <rect x="20" y="20" width="470" height="32" fill="#111110"/>
+        <rect x="40" y="88" width="330" height="28" fill="#ffffff"/>
+        <rect x="385" y="88" width="85" height="28"/>
+        <rect x="40" y="143" width="430" height="28" fill="#ffffff"/>
+        <rect x="40" y="198" width="430" height="28" fill="#ffffff"/>
+        <line x1="490" y1="102" x2="525" y2="102" stroke-width="1.5"/>
+        <line x1="490" y1="157" x2="525" y2="157" stroke-width="1.5"/>
+        <line x1="490" y1="212" x2="525" y2="212" stroke-width="1.5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="34" y="41" fill="#ffffff" font-weight="700">Block Parameters: S-Function</text>
+        <text x="40" y="80">S-function name:</text>
+        <text x="427" y="107" text-anchor="middle">Edit</text>
+        <text x="40" y="135">S-function parameters:</text>
+        <text x="40" y="190">S-function modules:</text>
+        <text x="535" y="97" font-size="14" font-weight="700">MEX ファイル名（拡張子なし）</text>
+        <text x="535" y="117" font-size="13">S_FUNCTION_NAME と同じ名前</text>
+        <text x="535" y="152" font-size="14" font-weight="700">パラメータの値をカンマ区切りで</text>
+        <text x="535" y="172" font-size="13">先頭から 0, 1, 2 … 番として読む</text>
+        <text x="535" y="207" font-size="14" font-weight="700">コード生成で使う追加ソース</text>
+        <text x="535" y="227" font-size="13">シミュレーションだけなら空でよい</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="14" fill="#111110">
+        <text x="50" y="107">sfun_gain</text>
+        <text x="50" y="162">2.5</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.3 S-Function ブロックのダイアログ。名前とパラメータの 2 欄を埋めれば動く</figcaption>
+</figure>
+
+<p>ブロックの配置は、コマンドでも行える。試験用のモデルを作るときに便利である。</p>
+
+<pre><code class="language-matlab">mdl = 'try_sfun';
+new_system(mdl); open_system(mdl);
+add_block('simulink/Sources/Sine Wave', [mdl '/Sine']);
+add_block('simulink/User-Defined Functions/S-Function', [mdl '/Gain'], ...
+          'FunctionName', 'sfun_gain', 'Parameters', '2.5');
+add_block('simulink/Sinks/Scope', [mdl '/Scope']);
+add_line(mdl, 'Sine/1', 'Gain/1');
+add_line(mdl, 'Gain/1', 'Scope/1');
+set_param(mdl, 'StopTime', '10');
+sim(mdl);</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="anatomy">ソースファイルの骨格</h2>
+
+<p>ファイルは上から 5 つの部分でできている。順番も含めて決まった形である。</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 560" width="880" role="img" aria-label="C MEX S-Function のソースファイルを構成する 5 つの部分">
+      <defs><marker id="f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="30" y="20" width="460" height="64"/>
+        <rect x="30" y="94" width="460" height="40"/>
+        <rect x="30" y="144" width="460" height="140" stroke-width="3"/>
+        <rect x="45" y="182" width="205" height="38"/>
+        <rect x="260" y="182" width="215" height="38"/>
+        <rect x="45" y="232" width="205" height="38"/>
+        <rect x="260" y="232" width="215" height="38"/>
+        <rect x="30" y="294" width="460" height="104" stroke-dasharray="7 5"/>
+        <rect x="30" y="408" width="460" height="134"/>
+        <line x1="490" y1="52" x2="522" y2="52" stroke-width="1.5"/>
+        <line x1="490" y1="114" x2="522" y2="114" stroke-width="1.5"/>
+        <line x1="490" y1="214" x2="522" y2="214" stroke-width="1.5"/>
+        <line x1="490" y1="346" x2="522" y2="346" stroke-width="1.5"/>
+        <rect x="560" y="415" width="300" height="52"/>
+        <rect x="560" y="485" width="300" height="52"/>
+        <line x1="490" y1="451" x2="558" y2="441" marker-end="url(#f4-ah)"/>
+        <line x1="490" y1="497" x2="558" y2="511" marker-end="url(#f4-ah)"/>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="14" fill="#111110">
+        <text x="45" y="46">#define S_FUNCTION_NAME  sfun_gain</text>
+        <text x="45" y="70">#define S_FUNCTION_LEVEL 2</text>
+        <text x="45" y="119">#include "simstruc.h"</text>
+        <g font-size="13" text-anchor="middle">
+          <text x="147" y="206">mdlInitializeSizes</text>
+          <text x="367" y="206">mdlInitializeSampleTimes</text>
+          <text x="147" y="256">mdlOutputs</text>
+          <text x="367" y="256">mdlTerminate</text>
+        </g>
+        <g font-size="13">
+          <text x="45" y="318">#define MDL_START</text>
+          <text x="45" y="340">#if defined(MDL_START)</text>
+          <text x="45" y="362">static void mdlStart(SimStruct *S) { … }</text>
+          <text x="45" y="384">#endif</text>
+          <text x="45" y="432">#ifdef MATLAB_MEX_FILE</text>
+          <text x="45" y="455">#include "simulink.c"</text>
+          <text x="45" y="478">#else</text>
+          <text x="45" y="501">#include "cg_sfun.h"</text>
+          <text x="45" y="524">#endif</text>
+        </g>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13.5" fill="#111110">
+        <text x="45" y="168" font-weight="700" font-size="14">必須のコールバック 4 つ</text>
+        <text x="530" y="46">名前はファイル名と同じにする</text>
+        <text x="530" y="66">レベルは常に 2 と書く</text>
+        <text x="530" y="119">SimStruct 型と ss マクロの定義</text>
+        <text x="530" y="208">中身が空でも 4 つとも書く</text>
+        <text x="530" y="228">（mdlTerminate は空でよい）</text>
+        <text x="530" y="340">任意のコールバック</text>
+        <text x="530" y="360">#define したものだけ登録される</text>
+        <text x="575" y="437">MATLAB_MEX_FILE が定義される</text>
+        <text x="575" y="457" font-weight="700">シミュレーション用 MEX</text>
+        <text x="575" y="507">それ以外</text>
+        <text x="575" y="527" font-weight="700">コード生成（Simulink Coder）</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.4 ソースファイルの構成。末尾の 5 行（トレーラ）はファイルの最後に 1 回だけ置き、関数の中に入れない</figcaption>
+</figure>
+
+<p>動く最小のソースを次に示す。入力をそのまま出力する。</p>
+
+<pre><code class="language-c">#define S_FUNCTION_NAME  sfun_skeleton   /* = file name = block's S-function name */
+#define S_FUNCTION_LEVEL 2
+#include "simstruc.h"
+
+/* (1) declare the shape of the block */
+static void mdlInitializeSizes(SimStruct *S)
+{
+    ssSetNumSFcnParams(S, 0);
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) return;
+
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, 1);
+    ssSetInputPortDirectFeedThrough(S, 0, 1);
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, 1);
+
+    ssSetNumSampleTimes(S, 1);
+    ssSetOptions(S, 0);
+}
+
+/* (2) register sample times */
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, INHERITED_SAMPLE_TIME);
+    ssSetOffsetTime(S, 0, 0.0);
+}
+
+/* (3) compute outputs: called at every time step */
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const real_T *u = ssGetInputPortRealSignal(S, 0);
+    real_T       *y = ssGetOutputPortRealSignal(S, 0);
+    UNUSED_ARG(tid);
+    y[0] = u[0];
+}
+
+/* (4) clean up: may be empty */
+static void mdlTerminate(SimStruct *S)
+{
+    UNUSED_ARG(S);
+}
+
+/* optional callback: enabled only because MDL_START is defined */
+#define MDL_START
+#if defined(MDL_START)
+static void mdlStart(SimStruct *S)
+{
+    UNUSED_ARG(S);
+}
+#endif
+
+/* trailer: required, exactly once, at the very end */
+#ifdef MATLAB_MEX_FILE
+#include "simulink.c"
+#else
+#include "cg_sfun.h"
+#endif</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">必須の関数</th><th>呼ばれる時</th><th>書くこと</th></tr>
+  <tr><td class="mb-rowlabel"><code>mdlInitializeSizes</code></td><td>名前の入力時、コンパイル時</td><td>ポート、状態、パラメータ、ワークの数と属性</td></tr>
+  <tr><td class="mb-rowlabel"><code>mdlInitializeSampleTimes</code></td><td>初期化中</td><td>サンプル時間の周期とオフセット</td></tr>
+  <tr><td class="mb-rowlabel"><code>mdlOutputs</code></td><td>毎ステップ</td><td>出力の計算</td></tr>
+  <tr><td class="mb-rowlabel"><code>mdlTerminate</code></td><td>シミュレーション終了時</td><td>後片付け（なければ空）</td></tr>
+</table>
+
+<ul>
+  <li>テンプレートは <code>matlabroot/toolbox/simulink/blocks/src/</code> にある。<code>sfuntmpl_basic.c</code> はよく使う関数だけ、<code>sfuntmpl_doc.c</code> は全関数と詳しい説明を含む</li>
+  <li>MathWorks の例は MATLAB で <code>sfundemos</code> と入力すると開く。例のソースは <code>matlabroot/toolbox/simulink/sfuntemplates/src/</code> にある（<code>csfunc.c</code>、<code>dsfunc.c</code>、<code>mixedm.c</code> など）</li>
+  <li>関数はすべて <code>static</code> にする。エンジンは末尾で取り込む <code>simulink.c</code> を通して関数を見つける</li>
+</ul>
+
+<pre><code class="language-matlab">edit(fullfile(matlabroot, 'toolbox', 'simulink', 'blocks', 'src', 'sfuntmpl_doc.c'))</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="simstruct">SimStruct：エンジンとの窓口</h2>
+
+<p>
+すべてのコールバックは引数 <code>SimStruct *S</code> を受け取る。
+SimStruct は、ブロック 1 個分の情報（ポート、状態、パラメータなど）をエンジンが持つ構造体である。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 385" width="880" role="img" aria-label="1 つの MEX のコードがブロックごとの SimStruct を読み書きする">
+      <defs><marker id="f5-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="20" y="55" width="130" height="60" stroke-width="3"/>
+        <rect x="20" y="235" width="130" height="60" stroke-width="3"/>
+        <line x1="150" y1="85" x2="218" y2="85"/>
+        <line x1="150" y1="265" x2="218" y2="265"/>
+        <rect x="220" y="20" width="360" height="130"/>
+        <rect x="220" y="20" width="360" height="30" fill="#111110"/>
+        <path d="M220 100 H580 M310 50 V150 M400 50 V150 M490 50 V150"/>
+        <rect x="220" y="200" width="360" height="130"/>
+        <rect x="220" y="200" width="360" height="30" fill="#111110"/>
+        <path d="M220 280 H580 M310 230 V330 M400 230 V330 M490 230 V330"/>
+        <rect x="660" y="110" width="200" height="160" stroke-width="3"/>
+        <line x1="660" y1="150" x2="584" y2="100" marker-end="url(#f5-ah)"/>
+        <line x1="660" y1="230" x2="584" y2="280" marker-end="url(#f5-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="85" y="82" font-size="14" font-weight="700">ブロック A</text>
+        <text x="85" y="262" font-size="14" font-weight="700">ブロック B</text>
+        <text x="400" y="40" fill="#ffffff" font-weight="700" font-size="14">SimStruct（A 用）</text>
+        <text x="400" y="220" fill="#ffffff" font-weight="700" font-size="14">SimStruct（B 用）</text>
+        <text x="265" y="80">パラメータ</text><text x="355" y="80">入力</text><text x="445" y="80">出力</text><text x="535" y="80">状態</text>
+        <text x="265" y="130">サンプル時間</text><text x="355" y="130">ワーク</text><text x="445" y="130">時刻</text><text x="535" y="130">エラー</text>
+        <text x="265" y="260">パラメータ</text><text x="355" y="260">入力</text><text x="445" y="260">出力</text><text x="535" y="260">状態</text>
+        <text x="265" y="310">サンプル時間</text><text x="355" y="310">ワーク</text><text x="445" y="310">時刻</text><text x="535" y="310">エラー</text>
+        <text x="622" y="186">S を通して</text>
+        <text x="622" y="204">読み書き</text>
+        <text x="440" y="370" font-size="14.5" font-weight="700">コードは 1 つ、SimStruct はブロックごとに 1 つ</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="85" y="102">sfun_gain</text>
+        <text x="85" y="282">sfun_gain</text>
+        <text x="760" y="135" font-weight="700" font-size="14">sfun_gain.mexw64</text>
+        <text x="760" y="168">mdlInitializeSizes(S)</text>
+        <text x="760" y="192">mdlOutputs(S, tid)</text>
+        <text x="760" y="216">mdlUpdate(S, tid)</text>
+        <text x="760" y="240">…</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.5 同じ S-Function を 2 個置くと、同じ関数が別々の S で呼ばれる。ブロックごとの値は S の中に置く</figcaption>
+</figure>
+
+<div class="mb-grid-2">
+  <div class="mb-card">
+    <div class="mb-card-label"><code>ssSet…</code>：宣言する</div>
+    <p>主に <code>mdlInitializeSizes</code> で使う。数・幅・型・オプションなど、ブロックの形をエンジンに伝える。</p>
+  </div>
+  <div class="mb-card">
+    <div class="mb-card-label"><code>ssGet…</code>：使う</div>
+    <p>主に実行中のコールバックで使う。入出力の配列、状態、パラメータ、時刻を取り出す。</p>
+  </div>
+</div>
+
+<p>SimStruct のメンバには直接触らず、必ず <code>ss</code> で始まるマクロを使う。</p>
+
+<!-- ============================================================ -->
+<h2 id="lifecycle">起動・初期化・実行・終了</h2>
+
+<p>
+エンジンは、コールバックを決まった順番で呼ぶ。全体は 4 つの段階に分かれる。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 365" width="880" role="img" aria-label="起動、初期化、実行、終了の 4 段階と、それぞれで呼ばれるコールバック">
+      <defs><marker id="f6-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="10" y="10" width="200" height="44" fill="#111110"/>
+        <rect x="230" y="10" width="200" height="44" fill="#111110"/>
+        <rect x="450" y="10" width="200" height="44" fill="#111110"/>
+        <rect x="670" y="10" width="200" height="44" fill="#111110"/>
+        <line x1="210" y1="32" x2="229" y2="32" marker-end="url(#f6-ah)"/>
+        <line x1="430" y1="32" x2="449" y2="32" marker-end="url(#f6-ah)"/>
+        <line x1="650" y1="32" x2="669" y2="32" marker-end="url(#f6-ah)"/>
+        <rect x="10" y="64" width="200" height="200"/>
+        <rect x="230" y="64" width="200" height="200"/>
+        <rect x="450" y="64" width="200" height="200"/>
+        <rect x="670" y="64" width="200" height="200"/>
+        <rect x="10" y="274" width="200" height="52" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <rect x="230" y="274" width="200" height="52" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <rect x="450" y="274" width="200" height="52" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <rect x="670" y="274" width="200" height="52" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <path d="M600 220 a 22 22 0 1 1 -12 -32" marker-end="url(#f6-ah)"/>
+        <line x1="10" y1="347" x2="866" y2="347" marker-end="url(#f6-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="16" fill="#ffffff" text-anchor="middle" font-weight="700">
+        <text x="110" y="38">1　起動</text>
+        <text x="330" y="38">2　初期化</text>
+        <text x="550" y="38">3　実行</text>
+        <text x="770" y="38">4　終了</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="12.5" fill="#111110" text-anchor="middle">
+        <text x="110" y="94">mdlInitializeSizes</text>
+        <text x="330" y="90">mdlInitializeSizes</text>
+        <text x="330" y="114">mdlSet…（伝播）</text>
+        <text x="330" y="138">mdlInitializeSampleTimes</text>
+        <text x="330" y="162">mdlSetWorkWidths</text>
+        <text x="330" y="186">mdlSetupRuntimeResources</text>
+        <text x="330" y="210">mdlStart</text>
+        <text x="330" y="234">mdlInitializeConditions</text>
+        <text x="550" y="94">mdlOutputs</text>
+        <text x="550" y="118">mdlUpdate</text>
+        <text x="550" y="142">mdlDerivatives</text>
+        <text x="550" y="166">mdlZeroCrossings</text>
+        <text x="770" y="94">mdlTerminate</text>
+        <text x="770" y="118">mdlCleanupRuntimeResources</text>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="12.5" fill="#111110" text-anchor="middle">
+        <text x="110" y="126">ポートの数を知り</text>
+        <text x="110" y="146">ブロックの形を描く</text>
+        <text x="548" y="214" text-anchor="end">繰り返す</text>
+        <text x="110" y="296">名前を入れて</text>
+        <text x="110" y="315">適用したとき</text>
+        <text x="330" y="296">モデルの更新</text>
+        <text x="330" y="315">シミュレーション開始</text>
+        <text x="550" y="296">終了時刻まで</text>
+        <text x="550" y="315">時刻を進めながら</text>
+        <text x="770" y="296">終了時刻・停止ボタン</text>
+        <text x="770" y="315">エラー</text>
+        <text x="866" y="339" text-anchor="end">時間</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.6 4 つの段階。下の点線枠は、その段階が始まるきっかけである</figcaption>
+</figure>
+
+<h3>1　起動：ブロックが MEX を読み込む</h3>
+
+<ul>
+  <li>ダイアログに名前を入れて適用すると、Simulink は MATLAB パスから MEX ファイルを探して読み込み、<code>mdlInitializeSizes</code> を呼ぶ。ポートの数が分かり、ブロックの形が描かれる</li>
+  <li><code>mdlInitializeSizes</code> は、この後のコンパイル時や、一部のパラメータ編集時にも呼ばれる。何度呼ばれても同じ結果になるように書く</li>
+  <li>読み込まれた MEX は、<code>clear mex</code> などで消すまで MATLAB のメモリに残る。ファイルスコープの <code>static</code> 変数の値も残る</li>
+</ul>
+
+<h3>2　初期化：形を決め、資源を用意し、初期値を入れる</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 760" width="880" role="img" aria-label="モデル初期化で呼ばれるコールバックの順序">
+      <defs><marker id="f7-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="20" y="12" width="34" height="20" stroke-width="3"/>
+        <rect x="120" y="12" width="34" height="20" stroke-dasharray="5 4"/>
+        <line x1="40" y1="50" x2="40" y2="725" stroke-width="3" marker-end="url(#f7-ah)"/>
+        <g stroke-width="1.5">
+          <line x1="40" y1="99" x2="70" y2="99"/><line x1="40" y1="137" x2="70" y2="137"/>
+          <line x1="40" y1="175" x2="70" y2="175"/><line x1="40" y1="213" x2="70" y2="213"/>
+          <line x1="40" y1="251" x2="70" y2="251"/><line x1="40" y1="289" x2="70" y2="289"/>
+          <line x1="40" y1="327" x2="70" y2="327"/><line x1="40" y1="365" x2="70" y2="365"/>
+          <line x1="40" y1="403" x2="70" y2="403"/><line x1="40" y1="441" x2="70" y2="441"/>
+          <line x1="40" y1="479" x2="70" y2="479"/><line x1="40" y1="547" x2="70" y2="547"/>
+          <line x1="40" y1="585" x2="70" y2="585"/><line x1="40" y1="653" x2="70" y2="653"/>
+          <line x1="40" y1="691" x2="70" y2="691"/>
+        </g>
+        <rect x="70" y="84" width="430" height="30" stroke-width="3"/>
+        <rect x="70" y="122" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="160" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="198" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="236" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="274" width="430" height="30" stroke-width="3"/>
+        <rect x="70" y="312" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="350" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="388" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="426" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="464" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="532" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="570" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="638" width="430" height="30" stroke-dasharray="6 4"/>
+        <rect x="70" y="676" width="430" height="30" stroke-dasharray="6 4"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="62" y="27">必須</text>
+        <text x="162" y="27">任意（#define MDL_… で有効にしたときだけ呼ばれる）</text>
+        <text x="70" y="74" font-weight="700" font-size="14">A　形を決める（モデルのコンパイル）</text>
+        <text x="70" y="522" font-weight="700" font-size="14">B　資源を用意する</text>
+        <text x="70" y="628" font-weight="700" font-size="14">C　初期値を入れる</text>
+        <text x="520" y="104">形を宣言。mdlCheckParameters は自分で呼ぶ</text>
+        <text x="520" y="142">フレーム信号を受け付けるか</text>
+        <text x="520" y="180">動的な幅を決める</text>
+        <text x="520" y="218">動的な次元を決める</text>
+        <text x="520" y="256">ポートごとのサンプル時間を決める</text>
+        <text x="520" y="294">ブロックのサンプル時間を登録する</text>
+        <text x="520" y="332">継承するデータ型を決める</text>
+        <text x="520" y="370">決まらない型に既定値を入れる</text>
+        <text x="520" y="408">実数か複素数かを決める</text>
+        <text x="520" y="446">決まらないときの既定値</text>
+        <text x="520" y="484">ワークベクトルの数と幅を確定する</text>
+        <text x="520" y="552">1 回だけの準備（コンパイルの最後）</text>
+        <text x="520" y="590">シミュレーションごとの準備</text>
+        <text x="520" y="658">状態に初期値を入れる</text>
+        <text x="520" y="696">定数サンプル時間なら出力を確定する</text>
+        <text x="60" y="750" font-weight="700" font-size="14">実行ループへ</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="12.5" fill="#111110">
+        <text x="82" y="104" font-weight="700">mdlInitializeSizes</text>
+        <text x="82" y="142">mdlSetInputPortFrameData</text>
+        <text x="82" y="180">mdlSetInputPortWidth / mdlSetOutputPortWidth</text>
+        <text x="82" y="218">mdlSetInputPortDimensionInfo / mdlSetOutputPortDimensionInfo</text>
+        <text x="82" y="256">mdlSetInputPortSampleTime / mdlSetOutputPortSampleTime</text>
+        <text x="82" y="294" font-weight="700">mdlInitializeSampleTimes</text>
+        <text x="82" y="332">mdlSetInputPortDataType / mdlSetOutputPortDataType</text>
+        <text x="82" y="370">mdlSetDefaultPortDataTypes</text>
+        <text x="82" y="408">mdlSetInputPortComplexSignal / mdlSetOutputPortComplexSignal</text>
+        <text x="82" y="446">mdlSetDefaultPortComplexSignals</text>
+        <text x="82" y="484">mdlSetWorkWidths</text>
+        <text x="82" y="552">mdlSetupRuntimeResources</text>
+        <text x="82" y="590">mdlStart</text>
+        <text x="82" y="658">mdlInitializeConditions</text>
+        <text x="82" y="696">mdlOutputs</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.7 初期化の順序。順序は MathWorks「How the Simulink Engine Interacts with C S-Functions」の Model Initialization 図に従い、A〜C のまとめと右の説明を加えた</figcaption>
+</figure>
+
+<ul>
+  <li>モデルに S-Function が複数あるとき、エンジンは 1 つのメソッドを全ブロック分呼んでから次のメソッドへ進む（例：全ブロックの <code>mdlInitializeSizes</code> の後に <code>mdlInitializeSampleTimes</code>）</li>
+  <li>A の <code>mdlSet…</code> 群は、ポートの幅・型などを「動的」にしたときだけ意味がある。固定値で宣言すれば書かなくてよい</li>
+  <li><code>mdlStart</code> はシミュレーションのたびに呼ばれる。<code>mdlSetupRuntimeResources</code>（R2016b で追加）は Fast Restart でも 1 回だけである</li>
+</ul>
+
+<h3>3　実行：メジャーステップとマイナーステップの繰り返し</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 670" width="880" role="img" aria-label="シミュレーションループで呼ばれるコールバック">
+      <defs><marker id="f8-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="380" y1="26" x2="380" y2="48" marker-end="url(#f8-ah)"/>
+        <rect x="60" y="50" width="640" height="270" stroke-width="3"/>
+        <rect x="80" y="88" width="300" height="32" stroke-dasharray="6 4"/>
+        <rect x="80" y="126" width="300" height="32" stroke-dasharray="6 4"/>
+        <rect x="80" y="164" width="300" height="32" stroke-dasharray="6 4"/>
+        <rect x="80" y="202" width="300" height="32" stroke-dasharray="6 4"/>
+        <rect x="80" y="240" width="300" height="32" stroke-width="3"/>
+        <rect x="80" y="278" width="300" height="32" stroke-dasharray="6 4"/>
+        <line x1="380" y1="320" x2="380" y2="348" marker-end="url(#f8-ah)"/>
+        <path d="M380 350 L450 375 L380 400 L310 375 Z"/>
+        <line x1="450" y1="375" x2="718" y2="375" marker-end="url(#f8-ah)"/>
+        <rect x="720" y="350" width="140" height="50" stroke-width="3"/>
+        <line x1="380" y1="400" x2="380" y2="428" marker-end="url(#f8-ah)"/>
+        <rect x="60" y="430" width="640" height="220"/>
+        <rect x="80" y="468" width="300" height="165" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <rect x="100" y="502" width="190" height="30"/>
+        <rect x="100" y="544" width="190" height="30"/>
+        <rect x="100" y="586" width="190" height="30"/>
+        <line x1="195" y1="532" x2="195" y2="542" marker-end="url(#f8-ah)"/>
+        <line x1="195" y1="574" x2="195" y2="584" marker-end="url(#f8-ah)"/>
+        <path d="M290 601 H322 V559 H292" marker-end="url(#f8-ah)"/>
+        <rect x="400" y="468" width="280" height="165" stroke-dasharray="6 4" stroke-width="1.5"/>
+        <rect x="420" y="523" width="190" height="30"/>
+        <rect x="420" y="565" width="190" height="30"/>
+        <line x1="515" y1="553" x2="515" y2="563" marker-end="url(#f8-ah)"/>
+        <path d="M610 580 H638 V538 H612" marker-end="url(#f8-ah)"/>
+        <path d="M60 540 H28 V70 H58" marker-end="url(#f8-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="380" y="18" text-anchor="middle">初期化から</text>
+        <text x="75" y="76" font-weight="700" font-size="14.5">メジャー時間ステップ（時刻 t<tspan baseline-shift="sub" font-size="10">n</tspan> で 1 回、結果を確定する）</text>
+        <text x="395" y="109">パラメータが変わったとき</text>
+        <text x="395" y="147">検査に通ったあと</text>
+        <text x="395" y="185">可変サンプル時間のとき</text>
+        <text x="395" y="223">リセット付きイネーブルで再開したとき</text>
+        <text x="395" y="261" font-weight="700">毎回</text>
+        <text x="395" y="299">離散状態などを次の値へ進める</text>
+        <text x="380" y="380" text-anchor="middle" font-size="13.5">終了時刻？</text>
+        <text x="585" y="367" text-anchor="middle">はい</text>
+        <text x="790" y="371" text-anchor="middle" font-weight="700">終了処理へ</text>
+        <text x="392" y="420">いいえ</text>
+        <text x="75" y="456" font-weight="700" font-size="14.5">マイナー時間ステップ（t<tspan baseline-shift="sub" font-size="10">n</tspan> から t<tspan baseline-shift="sub" font-size="10">n+1</tspan> まで積分する）</text>
+        <text x="95" y="490" font-weight="700">積分（連続状態があるとき）</text>
+        <text x="415" y="490" font-weight="700">ゼロクロッシング検出（あるとき）</text>
+        <text x="328" y="584" font-size="12">反復</text>
+        <text x="644" y="563" font-size="12">反復</text>
+        <text x="22" y="305" text-anchor="middle" transform="rotate(-90 22 305)">次の時刻へ</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110">
+        <text x="95" y="109">mdlCheckParameters</text>
+        <text x="95" y="147">mdlProcessParameters</text>
+        <text x="95" y="185">mdlGetTimeOfNextVarHit</text>
+        <text x="95" y="223">mdlInitializeConditions</text>
+        <text x="95" y="261" font-weight="700">mdlOutputs</text>
+        <text x="95" y="299">mdlUpdate</text>
+        <text x="790" y="391" text-anchor="middle" font-size="12.5">mdlTerminate</text>
+        <g text-anchor="middle">
+          <text x="195" y="522">mdlDerivatives</text>
+          <text x="195" y="564">mdlOutputs</text>
+          <text x="195" y="606">mdlDerivatives</text>
+          <text x="515" y="543">mdlOutputs</text>
+          <text x="515" y="585">mdlZeroCrossings</text>
+        </g>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.8 シミュレーションループ。点線は条件付き。MathWorks の Simulation Loop 図をもとに、1 周をメジャーステップから始まる形に描き直した（原典にも「最初のステップではマイナーステップを飛ばす」とある）</figcaption>
+</figure>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 270" width="880" role="img" aria-label="時間軸上のメジャーステップとマイナーステップ">
+      <defs><marker id="f9-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="40" y1="190" x2="860" y2="190" marker-end="url(#f9-ah)"/>
+        <rect x="25" y="30" width="150" height="50" fill="#111110"/>
+        <rect x="325" y="30" width="150" height="50" fill="#111110"/>
+        <rect x="625" y="30" width="150" height="50" fill="#111110"/>
+        <line x1="100" y1="80" x2="100" y2="180" stroke-dasharray="5 4" stroke-width="1.5"/>
+        <line x1="400" y1="80" x2="400" y2="180" stroke-dasharray="5 4" stroke-width="1.5"/>
+        <line x1="700" y1="80" x2="700" y2="180" stroke-dasharray="5 4" stroke-width="1.5"/>
+        <path d="M115 138 V128 H385 V138" stroke-width="1.5"/>
+        <path d="M415 138 V128 H685 V138" stroke-width="1.5"/>
+        <circle cx="175" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="250" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="325" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="475" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="550" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="625" cy="190" r="5" fill="#ffffff"/>
+        <circle cx="100" cy="190" r="8" fill="#111110"/>
+        <circle cx="400" cy="190" r="8" fill="#111110"/>
+        <circle cx="700" cy="190" r="8" fill="#111110"/>
+        <circle cx="60" cy="245" r="7" fill="#111110"/>
+        <circle cx="460" cy="245" r="5" fill="#ffffff"/>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#ffffff" text-anchor="middle">
+        <text x="100" y="51">mdlOutputs</text><text x="100" y="70">mdlUpdate</text>
+        <text x="400" y="51">mdlOutputs</text><text x="400" y="70">mdlUpdate</text>
+        <text x="700" y="51">mdlOutputs</text><text x="700" y="70">mdlUpdate</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="12.5" fill="#111110" text-anchor="middle">
+        <text x="250" y="119">mdlDerivatives / mdlOutputs</text>
+        <text x="550" y="119">mdlDerivatives / mdlOutputs</text>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="250" y="101">マイナーステップ（途中の評価）</text>
+        <text x="550" y="101">マイナーステップ（途中の評価）</text>
+        <text x="100" y="218">t<tspan baseline-shift="sub" font-size="10">n</tspan></text>
+        <text x="400" y="218">t<tspan baseline-shift="sub" font-size="10">n+1</tspan></text>
+        <text x="700" y="218">t<tspan baseline-shift="sub" font-size="10">n+2</tspan></text>
+        <text x="76" y="250" text-anchor="start">メジャーステップ：結果が確定する時刻</text>
+        <text x="474" y="250" text-anchor="start">マイナーステップ：ソルバーの途中計算（値は仮）</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.9 時間軸で見たステップ。連続状態がある場合、mdlOutputs はマイナーステップでも呼ばれる</figcaption>
+</figure>
+
+<ul>
+  <li><code>mdlOutputs</code> はマイナーステップでも呼ばれるので、中で状態を書き換えない。状態の更新は <code>mdlUpdate</code> に書く</li>
+  <li><code>mdlDerivatives</code> は、呼ばれるたびにすべての微分値を書く</li>
+  <li><code>mdlUpdate</code> が呼ばれるのは、離散状態がある場合か、直接フィードスルーのない場合である。どちらでもないのに呼んでほしいときは <code>ssSetNumDiscStates</code> で離散状態を宣言する</li>
+</ul>
+
+<h3>4　終了：後片付けの 2 段階</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 262" width="880" role="img" aria-label="通常実行と Fast Restart で終了系コールバックが呼ばれる回数">
+      <defs><marker id="f10-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="120" y="40" width="90" height="36" stroke-width="3"/>
+        <rect x="225" y="40" width="70" height="36"/>
+        <rect x="310" y="40" width="70" height="36"/>
+        <rect x="395" y="40" width="95" height="36"/>
+        <rect x="505" y="40" width="90" height="36" stroke-width="3"/>
+        <line x1="210" y1="58" x2="224" y2="58" marker-end="url(#f10-ah)"/>
+        <line x1="295" y1="58" x2="309" y2="58" marker-end="url(#f10-ah)"/>
+        <line x1="380" y1="58" x2="394" y2="58" marker-end="url(#f10-ah)"/>
+        <line x1="490" y1="58" x2="504" y2="58" marker-end="url(#f10-ah)"/>
+        <rect x="120" y="130" width="90" height="36" stroke-width="3"/>
+        <rect x="225" y="130" width="70" height="36"/>
+        <rect x="310" y="130" width="70" height="36"/>
+        <rect x="395" y="130" width="95" height="36"/>
+        <rect x="505" y="130" width="70" height="36"/>
+        <rect x="590" y="130" width="70" height="36"/>
+        <rect x="675" y="130" width="95" height="36"/>
+        <rect x="785" y="130" width="90" height="36" stroke-width="3"/>
+        <line x1="210" y1="148" x2="224" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="295" y1="148" x2="309" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="380" y1="148" x2="394" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="490" y1="148" x2="504" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="575" y1="148" x2="589" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="660" y1="148" x2="674" y2="148" marker-end="url(#f10-ah)"/>
+        <line x1="770" y1="148" x2="784" y2="148" marker-end="url(#f10-ah)"/>
+        <path d="M225 176 V184 H490 V176" stroke-width="1.5"/>
+        <path d="M505 176 V184 H770 V176" stroke-width="1.5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13.5" fill="#111110" text-anchor="middle">
+        <text x="20" y="63" text-anchor="start" font-weight="700">通常</text>
+        <text x="20" y="153" text-anchor="start" font-weight="700">Fast Restart</text>
+        <text x="345" y="63">ループ</text>
+        <text x="345" y="153">ループ</text>
+        <text x="625" y="153">ループ</text>
+        <text x="357" y="203">1 回目のシミュレーション</text>
+        <text x="637" y="203">2 回目のシミュレーション</text>
+        <text x="165" y="190">1 回だけ</text>
+        <text x="830" y="190">解除時に 1 回</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="165" y="63">Setup</text><text x="260" y="63">Start</text><text x="442" y="63">Terminate</text><text x="550" y="63">Cleanup</text>
+        <text x="165" y="153">Setup</text><text x="260" y="153">Start</text><text x="442" y="153">Terminate</text>
+        <text x="540" y="153">Start</text><text x="722" y="153">Terminate</text><text x="830" y="153">Cleanup</text>
+        <g text-anchor="start" font-size="12.5">
+          <text x="120" y="234">Setup = mdlSetupRuntimeResources</text>
+          <text x="470" y="234">Start = mdlStart</text>
+          <text x="120" y="254">Cleanup = mdlCleanupRuntimeResources</text>
+          <text x="470" y="254">Terminate = mdlTerminate</text>
+        </g>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.10 Fast Restart（再コンパイルせずにシミュレーションを繰り返す機能）では、Start と Terminate は毎回、Setup と Cleanup は 1 回だけ呼ばれる</figcaption>
+</figure>
+
+<ul>
+  <li>終了時刻に達したとき、停止ボタンが押されたとき、エラーが起きたとき、エンジンはループを抜けて <code>mdlTerminate</code> へ進む。停止ボタンの場合は、いまのステップを終えてから抜ける</li>
+  <li><code>mdlTerminate</code> は通常、少なくとも 1 つの <code>mdlStart</code> がエラーなく実行された後にだけ呼ばれる。<code>SS_OPTION_CALL_TERMINATE_ON_EXIT</code> を付けると、<code>mdlInitializeSizes</code> が呼ばれていれば必ず呼ばれる</li>
+  <li>確保と解放は対にする。<code>mdlStart</code> で確保したら <code>mdlTerminate</code> で、<code>mdlSetupRuntimeResources</code> で確保したら <code>mdlCleanupRuntimeResources</code> で解放する</li>
+</ul>
+
+<details>
+  <summary>原典の図（MathWorks、R2026b）</summary>
+  <figure class="mb-figure">
+    <div class="mb-figure-frame">
+      <img src="https://www.mathworks.com/help/simulink/sfg/sfun_model_initialization_1.png" alt="MathWorks による Model Initialization のフローチャート">
+    </div>
+    <figcaption>原典の図 Model Initialization。出所：<a href="https://www.mathworks.com/help/simulink/sfg/how-the-simulink-engine-interacts-with-c-s-functions.html">MathWorks「How the Simulink Engine Interacts with C S-Functions」</a></figcaption>
+  </figure>
+  <figure class="mb-figure">
+    <div class="mb-figure-frame">
+      <img src="https://www.mathworks.com/help/simulink/sfg/sfunc_simulation_loop.png" alt="MathWorks による Simulation Loop のフローチャート">
+    </div>
+    <figcaption>原典の図 Simulation Loop。出所：同上</figcaption>
+  </figure>
+</details>
+
+<!-- ============================================================ -->
+<h2 id="sizes">mdlInitializeSizes：ブロックの設計図</h2>
+
+<p>
+<code>mdlInitializeSizes</code> は、ブロックの外形と内部の入れ物をすべて宣言する場所である。
+ここで宣言しなかったものは、後のコールバックで使えない。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 430" width="880" role="img" aria-label="mdlInitializeSizes で宣言する項目と対応するマクロ">
+      <defs><marker id="f11-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="370" y="20" width="140" height="46"/>
+        <line x1="440" y1="66" x2="440" y2="118" marker-end="url(#f11-ah)"/>
+        <rect x="300" y="120" width="280" height="190" stroke-width="3"/>
+        <rect x="330" y="160" width="220" height="66" stroke-dasharray="6 4"/>
+        <circle cx="352" cy="270" r="15"/>
+        <path d="M352 270 V259 M352 270 H361"/>
+        <line x1="236" y1="290" x2="298" y2="290" marker-end="url(#f11-ah)"/>
+        <line x1="580" y1="290" x2="648" y2="290" marker-end="url(#f11-ah)"/>
+        <rect x="300" y="335" width="280" height="80" stroke-dasharray="6 4"/>
+        <line x1="440" y1="310" x2="440" y2="335"/>
+        <rect x="20" y="335" width="250" height="80"/>
+        <line x1="270" y1="375" x2="300" y2="310" stroke-dasharray="5 4" stroke-width="1.5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110">
+        <text x="440" y="40" text-anchor="middle" font-weight="700">パラメータ</text>
+        <text x="530" y="34" font-size="13">ダイアログに入れた個数と照合する</text>
+        <text x="440" y="146" text-anchor="middle" font-weight="700">S-Function ブロック</text>
+        <text x="440" y="180" text-anchor="middle" font-weight="700" font-size="13">状態</text>
+        <text x="20" y="128" font-weight="700">入力ポート</text>
+        <text x="660" y="128" font-weight="700">出力ポート</text>
+        <text x="266" y="282" text-anchor="middle">u</text>
+        <text x="614" y="282" text-anchor="middle">y</text>
+        <text x="440" y="355" text-anchor="middle" font-weight="700">ワークベクトル</text>
+        <text x="145" y="355" text-anchor="middle" font-weight="700">動作オプション</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="12.5" fill="#111110">
+        <text x="440" y="58" text-anchor="middle" font-size="12">ssSetNumSFcnParams</text>
+        <text x="530" y="54" font-size="12">ssGetSFcnParamsCount</text>
+        <text x="440" y="200" text-anchor="middle">ssSetNumContStates</text>
+        <text x="440" y="218" text-anchor="middle">ssSetNumDiscStates</text>
+        <text x="376" y="275">ssSetNumSampleTimes</text>
+        <text x="20" y="150">ssSetNumInputPorts</text>
+        <text x="20" y="170">ssSetInputPortWidth</text>
+        <text x="20" y="190">ssSetInputPortDataType</text>
+        <text x="20" y="210">ssSetInputPortComplexSignal</text>
+        <text x="20" y="230">ssSetInputPortDirectFeedThrough</text>
+        <text x="20" y="250">ssSetInputPortRequiredContiguous</text>
+        <text x="660" y="150">ssSetNumOutputPorts</text>
+        <text x="660" y="170">ssSetOutputPortWidth</text>
+        <text x="660" y="190">ssSetOutputPortDataType</text>
+        <text x="660" y="210">ssSetOutputPortComplexSignal</text>
+        <g text-anchor="middle" font-size="12">
+          <text x="440" y="374">ssSetNumDWork / ssSetNumRWork / ssSetNumIWork</text>
+          <text x="440" y="391">ssSetNumPWork / ssSetNumModes</text>
+          <text x="440" y="408">ssSetNumNonsampledZCs</text>
+          <text x="145" y="378">ssSetOptions</text>
+          <text x="145" y="398">ssSetOperatingPointCompliance</text>
+        </g>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.11 mdlInitializeSizes で宣言するもの。時計の印はサンプル時間の数</figcaption>
+</figure>
+
+<p>書く順番には 1 つだけ決まりがある。ポートの属性を設定する前に、ポートの数を設定する（存在しないポートに設定するとセグメンテーション違反になる）。典型的な形を次に示す。</p>
+
+<pre><code class="language-c">static void mdlInitializeSizes(SimStruct *S)
+{
+    /* parameters: declare the count, then compare with the dialog */
+    ssSetNumSFcnParams(S, 1);
+#if defined(MATLAB_MEX_FILE)
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) {
+        return;                      /* Simulink reports the mismatch */
+    }
+    mdlCheckParameters(S);           /* not called automatically at start */
+    if (ssGetErrorStatus(S) != NULL) {
+        return;
+    }
+#endif
+
+    /* states */
+    ssSetNumContStates(S, 0);
+    ssSetNumDiscStates(S, 0);
+
+    /* ports: the count first, then each port's attributes */
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, DYNAMICALLY_SIZED);
+    ssSetInputPortDirectFeedThrough(S, 0, 1);
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, DYNAMICALLY_SIZED);
+
+    /* sample times and work vectors */
+    ssSetNumSampleTimes(S, 1);
+    ssSetNumRWork(S, 0);
+    ssSetNumIWork(S, 0);
+    ssSetNumPWork(S, 0);
+    ssSetNumModes(S, 0);
+    ssSetNumNonsampledZCs(S, 0);
+
+    /* behavior */
+    ssSetOperatingPointCompliance(S, USE_DEFAULT_OPERATING_POINT);
+    ssSetOptions(S, SS_OPTION_EXCEPTION_FREE_CODE);
+}</code></pre>
+
+<ul>
+  <li><code>ssSetNumInputPorts</code> と <code>ssSetNumOutputPorts</code> は、失敗すると false を返す。そのときは何もせずに戻る</li>
+  <li>パラメータ数が合わないときは、何もせずに戻れば Simulink が不一致を報告する</li>
+  <li>数や幅を後で決めたいものは <code>DYNAMICALLY_SIZED</code> にしておき、<code>mdlSetWorkWidths</code> などで確定させる</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="ports">入出力ポート</h2>
+
+<p>ポートには 5 つの属性がある。幅（次元）、データ型、複素数かどうか、直接フィードスルー、メモリが連続かどうか、である。</p>
+
+<h3>幅と次元</h3>
+
+<table>
+  <tr><th class="mb-rowlabel">マクロ</th><th>指定するもの</th></tr>
+  <tr><td class="mb-rowlabel"><code>ssSetInputPortWidth</code></td><td>ベクトルの長さ。<code>DYNAMICALLY_SIZED</code> で接続から決める</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssSetInputPortMatrixDimensions</code></td><td>行列の行数と列数</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssSetInputPortDimensionInfo</code></td><td>一般の次元情報。<code>DYNAMIC_DIMENSION</code> で接続から決める</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetInputPortWidth</code></td><td>確定した幅を実行時に読む</td></tr>
+</table>
+
+<p>出力ポートにも同じ形のマクロがある（<code>ssSetOutputPortWidth</code>、<code>ssSetOutputPortMatrixDimensions</code>、<code>ssSetOutputPortDimensionInfo</code>、<code>ssGetOutputPortWidth</code>）。</p>
+
+<h3>データ型と複素数</h3>
+
+<table>
+  <tr><th class="mb-rowlabel">データ型 ID</th><th>C の型</th><th>MATLAB の型</th></tr>
+  <tr><td class="mb-rowlabel"><code>SS_DOUBLE</code>（既定）</td><td><code>real_T</code></td><td><code>double</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_SINGLE</code></td><td><code>real32_T</code></td><td><code>single</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_INT8</code> / <code>SS_UINT8</code></td><td><code>int8_T</code> / <code>uint8_T</code></td><td><code>int8</code> / <code>uint8</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_INT16</code> / <code>SS_UINT16</code></td><td><code>int16_T</code> / <code>uint16_T</code></td><td><code>int16</code> / <code>uint16</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_INT32</code> / <code>SS_UINT32</code></td><td><code>int32_T</code> / <code>uint32_T</code></td><td><code>int32</code> / <code>uint32</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_BOOLEAN</code></td><td><code>boolean_T</code></td><td><code>logical</code></td></tr>
+</table>
+
+<ul>
+  <li>型は <code>ssSetInputPortDataType(S, port, id)</code> と <code>ssSetOutputPortDataType</code> で指定する。<code>DYNAMICALLY_TYPED</code> にすると接続から決まる</li>
+  <li>複素数は <code>ssSetInputPortComplexSignal(S, port, c)</code> で指定する。<code>c</code> は <code>COMPLEX_NO</code>、<code>COMPLEX_YES</code>、<code>COMPLEX_INHERITED</code> のいずれか</li>
+  <li>ID 9 以降は固定小数点、バス、列挙型などの独自型に使われる</li>
+</ul>
+
+<h3>直接フィードスルー</h3>
+
+<p>
+直接フィードスルーとは、その入力の<strong>いまの値</strong>を使って出力を計算することである。
+<code>mdlOutputs</code>（可変サンプル時間なら <code>mdlGetTimeOfNextVarHit</code> も）が入力 u を読むなら 1、読まないなら 0 を宣言する。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 260" width="880" role="img" aria-label="直接フィードスルーあり、なし、代数ループの比較">
+      <defs><marker id="f12-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="80" y="60" width="130" height="80" stroke-width="3"/>
+        <rect x="125" y="85" width="40" height="30"/>
+        <line x1="20" y1="100" x2="78" y2="100" marker-end="url(#f12-ah)"/>
+        <line x1="80" y1="100" x2="125" y2="100"/>
+        <line x1="165" y1="100" x2="210" y2="100"/>
+        <line x1="210" y1="100" x2="272" y2="100" marker-end="url(#f12-ah)"/>
+        <rect x="375" y="60" width="130" height="80" stroke-width="3"/>
+        <rect x="415" y="80" width="50" height="40" fill="#111110"/>
+        <line x1="315" y1="100" x2="373" y2="100" marker-end="url(#f12-ah)"/>
+        <line x1="375" y1="100" x2="413" y2="100" marker-end="url(#f12-ah)"/>
+        <line x1="465" y1="100" x2="505" y2="100"/>
+        <line x1="505" y1="100" x2="567" y2="100" marker-end="url(#f12-ah)"/>
+        <rect x="670" y="60" width="130" height="80" stroke-width="3"/>
+        <rect x="715" y="85" width="40" height="30"/>
+        <line x1="670" y1="100" x2="715" y2="100"/>
+        <line x1="755" y1="100" x2="800" y2="100"/>
+        <path d="M800 100 H840 V165 H630 V100 H668" marker-end="url(#f12-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="145" y="30" font-weight="700" font-size="15">あり</text>
+        <text x="440" y="30" font-weight="700" font-size="15">なし</text>
+        <text x="735" y="30" font-weight="700" font-size="15">あり＋遅れのない輪</text>
+        <text x="145" y="105">×k</text>
+        <text x="440" y="105" fill="#ffffff" font-weight="700">x</text>
+        <text x="735" y="105">×k</text>
+        <text x="40" y="92">u</text><text x="250" y="92">y</text>
+        <text x="335" y="92">u</text><text x="545" y="92">y</text>
+        <text x="145" y="180">y = k・u</text>
+        <text x="145" y="202" font-size="13">mdlOutputs が u を読む</text>
+        <text x="440" y="180">y = x、dx/dt = u</text>
+        <text x="440" y="202" font-size="13">u は状態に入るだけ。出力は x から</text>
+        <text x="735" y="190" font-size="13">y を決めるには u が要り</text>
+        <text x="735" y="210" font-size="13">u を決めるには y が要る</text>
+        <text x="735" y="240" font-weight="700">代数ループ</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="145" y="235">DirectFeedThrough = 1</text>
+        <text x="440" y="235">DirectFeedThrough = 0</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.12 宣言はエンジンが実行順序を決めるのと、代数ループを見つけるのに使われる。宣言が実際と違うと結果が予測できなくなる</figcaption>
+</figure>
+
+<h3>信号の読み書き</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 292" width="880" role="img" aria-label="連続メモリの入力とポインタ配列の入力の違い">
+      <defs><marker id="f13-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="440" y1="10" x2="440" y2="260" stroke-width="1.5" stroke-dasharray="4 5"/>
+        <rect x="40" y="105" width="50" height="40" stroke-width="3"/>
+        <line x1="90" y1="125" x2="138" y2="125" marker-end="url(#f13-ah)"/>
+        <rect x="140" y="105" width="240" height="40"/>
+        <path d="M200 105 V145 M260 105 V145 M320 105 V145"/>
+        <rect x="460" y="90" width="64" height="36" stroke-width="3"/>
+        <line x1="524" y1="108" x2="558" y2="108" marker-end="url(#f13-ah)"/>
+        <rect x="560" y="90" width="240" height="36"/>
+        <path d="M620 90 V126 M680 90 V126 M740 90 V126"/>
+        <line x1="590" y1="126" x2="567" y2="163" marker-end="url(#f13-ah)"/>
+        <line x1="650" y1="126" x2="662" y2="193" marker-end="url(#f13-ah)"/>
+        <line x1="710" y1="126" x2="736" y2="168" marker-end="url(#f13-ah)"/>
+        <line x1="770" y1="126" x2="818" y2="198" marker-end="url(#f13-ah)"/>
+        <rect x="545" y="165" width="44" height="28"/>
+        <rect x="640" y="195" width="44" height="28"/>
+        <rect x="714" y="170" width="44" height="28"/>
+        <rect x="796" y="200" width="44" height="28"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="220" y="30" font-weight="700" font-size="15">連続メモリ（新しいコードはこちら）</text>
+        <text x="660" y="30" font-weight="700" font-size="15">ポインタ配列（古いコードで見る形）</text>
+        <text x="220" y="185" font-size="13">要素が隣り合って並ぶ</text>
+        <text x="660" y="256" font-size="13">要素ごとにポインタをたどる</text>
+        <text x="220" y="215" font-size="13">読み方：<tspan font-family="Ubuntu Mono, monospace">u[i]</tspan></text>
+        <text x="660" y="280" font-size="13">読み方：<tspan font-family="Ubuntu Mono, monospace">*uPtrs[i]</tspan></text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="220" y="62" font-size="12.5">const real_T *u = ssGetInputPortRealSignal(S, 0);</text>
+        <text x="660" y="62" font-size="11.5">InputRealPtrsType uPtrs = ssGetInputPortRealSignalPtrs(S, 0);</text>
+        <text x="65" y="130">u</text>
+        <text x="170" y="130">u[0]</text><text x="230" y="130">u[1]</text><text x="290" y="130">u[2]</text><text x="350" y="130">u[3]</text>
+        <text x="492" y="113">uPtrs</text>
+        <text x="590" y="113">p0</text><text x="650" y="113">p1</text><text x="710" y="113">p2</text><text x="770" y="113">p3</text>
+        <text x="567" y="184">u0</text><text x="662" y="214">u1</text><text x="736" y="189">u2</text><text x="818" y="219">u3</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.13 入力信号の 2 つの受け取り方。R2026a 以降、S-Function ブロックは連続メモリの入力だけをサポートする</figcaption>
+</figure>
+
+<p>
+新しく書くコードでは、<code>mdlInitializeSizes</code> で <code>ssSetInputPortRequiredContiguous(S, port, 1)</code> を宣言し、連続メモリとして読む。
+ポインタ配列（<code>…SignalPtrs</code>）は既存コードを読むために知っておけばよい。
+</p>
+
+<table>
+  <tr><th class="mb-rowlabel">マクロ</th><th>戻り値</th><th>使う場面</th></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetInputPortRealSignal</code></td><td><code>const real_T *</code></td><td>double 入力（連続を宣言したとき）</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetInputPortSignal</code></td><td><code>const void *</code></td><td>double 以外の入力。型に合わせてキャストする</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetOutputPortRealSignal</code></td><td><code>real_T *</code></td><td>double 出力</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetOutputPortSignal</code></td><td><code>void *</code></td><td>double 以外の出力</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetInputPortRealSignalPtrs</code></td><td><code>InputRealPtrsType</code></td><td>古い形。要素は <code>*uPtrs[i]</code></td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetInputPortSignalPtrs</code></td><td><code>InputPtrsType</code></td><td>古い形。double 以外</td></tr>
+</table>
+
+<p>double 以外の例として、int32 の入出力を読み書きする断片を示す。</p>
+
+<pre><code class="language-c">/* in mdlInitializeSizes */
+ssSetInputPortDataType(S, 0, SS_INT32);
+ssSetOutputPortDataType(S, 0, SS_INT32);
+
+/* in mdlOutputs */
+const int32_T *u = (const int32_T *) ssGetInputPortSignal(S, 0);
+int32_T       *y = (int32_T *) ssGetOutputPortSignal(S, 0);
+int_T          n = ssGetOutputPortWidth(S, 0);
+int_T          i;
+for (i = 0; i &lt; n; i++) {
+    y[i] = 2 * u[i];
+}</code></pre>
+
+<p>出力の配列は、<code>mdlStart</code>、<code>mdlInitializeConditions</code>、シミュレーションループ内のコールバックから使える。</p>
+
+<h3>動的なポートを自分で決める</h3>
+
+<p>
+幅・型・複素数を「動的」にしたポートは、初期化の伝播段階（fig.7 の A）でエンジンが候補を渡してくる。
+受け入れるなら <code>ssSet…</code> で確定し、受け入れられないなら <code>ssSetErrorStatus</code> でエラーにする。
+これらのコールバックはシミュレーション専用なので <code>#if defined(MATLAB_MEX_FILE)</code> の中に書く。
+</p>
+
+<pre><code class="language-c">#if defined(MATLAB_MEX_FILE)
+#define MDL_SET_INPUT_PORT_WIDTH
+static void mdlSetInputPortWidth(SimStruct *S, int_T port, int_T width)
+{
+    ssSetInputPortWidth(S, port, width);
+    if (ssGetOutputPortWidth(S, 0) == DYNAMICALLY_SIZED) {
+        ssSetOutputPortWidth(S, 0, width);       /* output follows input */
+    }
+}
+
+#define MDL_SET_OUTPUT_PORT_WIDTH
+static void mdlSetOutputPortWidth(SimStruct *S, int_T port, int_T width)
+{
+    ssSetOutputPortWidth(S, port, width);
+    if (ssGetInputPortWidth(S, 0) == DYNAMICALLY_SIZED) {
+        ssSetInputPortWidth(S, 0, width);        /* input follows output */
+    }
+}
+#endif</code></pre>
+
+<ul>
+  <li>入力も出力も <code>DYNAMICALLY_SIZED</code> の 1 入力 1 出力なら、MathWorks の例 <code>timestwo.c</code> のようにこれらを書かなくても動く</li>
+  <li>データ型を実装しない場合、エンジンはどの型も受け付けるとみなす。複素数も同様である</li>
+  <li>接続から決まらないときは <code>mdlSetDefaultPortDimensionInfo</code>、<code>mdlSetDefaultPortDataTypes</code>、<code>mdlSetDefaultPortComplexSignals</code> が呼ばれる。既に決まったポートを変えるとエラーになるので、未確定かどうかを調べてから設定する</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="sampletime">サンプル時間と時刻</h2>
+
+<p>
+サンプル時間は「ブロックをいつ実行するか」を表す、[周期, オフセット] の組である。
+数を <code>mdlInitializeSizes</code> で <code>ssSetNumSampleTimes</code> により宣言し、値を <code>mdlInitializeSampleTimes</code> で登録する。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 430" width="880" role="img" aria-label="サンプル時間の種類と実行される時刻">
+      <defs><marker id="f14-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="350" y1="40" x2="850" y2="40" stroke-width="4"/>
+        <path d="M350 108 H430 V100 H540 V94 H640 V102 H760 V96 H850"/>
+        <g fill="#111110" stroke="none">
+          <circle cx="350" cy="108" r="4"/><circle cx="430" cy="100" r="4"/><circle cx="540" cy="94" r="4"/>
+          <circle cx="640" cy="102" r="4"/><circle cx="760" cy="96" r="4"/><circle cx="850" cy="96" r="4"/>
+        </g>
+        <line x1="350" y1="160" x2="850" y2="160" stroke-width="1"/>
+        <path d="M350 148 V172 M475 148 V172 M600 148 V172 M725 148 V172 M850 148 V172" stroke-width="3"/>
+        <line x1="350" y1="220" x2="850" y2="220" stroke-width="1"/>
+        <path d="M375 208 V232 M500 208 V232 M625 208 V232 M750 208 V232" stroke-width="3"/>
+        <line x1="350" y1="280" x2="850" y2="280" stroke-width="1"/>
+        <path d="M350 268 V292 M475 268 V292 M600 268 V292 M725 268 V292 M850 268 V292" stroke-width="3" stroke-dasharray="4 3"/>
+        <line x1="350" y1="340" x2="850" y2="340" stroke-width="1"/>
+        <path d="M350 328 V352 M385 328 V352 M450 328 V352 M520 328 V352 M640 328 V352 M700 328 V352 M850 328 V352" stroke-width="3"/>
+        <line x1="340" y1="385" x2="862" y2="385" marker-end="url(#f14-ah)"/>
+        <path d="M350 380 V390 M475 380 V390 M600 380 V390 M725 380 V390 M850 380 V390" stroke-width="1.5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110">
+        <text x="10" y="36" font-weight="700">連続</text>
+        <text x="10" y="96" font-weight="700">連続（マイナーステップでは値を固定）</text>
+        <text x="10" y="156" font-weight="700">離散（周期 0.5 秒）</text>
+        <text x="10" y="216" font-weight="700">離散（周期 0.5 秒、オフセット 0.1 秒）</text>
+        <text x="10" y="276" font-weight="700">継承（接続元と同じになる）</text>
+        <text x="10" y="336" font-weight="700">可変（次の時刻を自分で決める）</text>
+        <g text-anchor="middle" font-size="13">
+          <text x="350" y="407">0</text><text x="475" y="407">0.5</text><text x="600" y="407">1.0</text>
+          <text x="725" y="407">1.5</text><text x="850" y="407">2.0</text>
+        </g>
+        <text x="866" y="426" text-anchor="end" font-size="13">時刻（秒）</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="11.5" fill="#111110">
+        <text x="10" y="54">CONTINUOUS_SAMPLE_TIME, 0.0</text>
+        <text x="10" y="114">CONTINUOUS_SAMPLE_TIME, FIXED_IN_MINOR_STEP_OFFSET</text>
+        <text x="10" y="174">0.5, 0.0</text>
+        <text x="10" y="234">0.5, 0.1</text>
+        <text x="10" y="294">INHERITED_SAMPLE_TIME, 0.0</text>
+        <text x="10" y="354">VARIABLE_SAMPLE_TIME, 0.0</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.14 サンプル時間の種類。左の 2 行目が登録する [周期, オフセット] の組、右が実行される時刻である。縦線は実行時刻、太線は常に実行されることを表す</figcaption>
+</figure>
+
+<table>
+  <tr><th class="mb-rowlabel">定数</th><th>値</th><th>意味</th></tr>
+  <tr><td class="mb-rowlabel"><code>CONTINUOUS_SAMPLE_TIME</code></td><td><code>0.0</code></td><td>連続。マイナーステップでも実行される</td></tr>
+  <tr><td class="mb-rowlabel"><code>INHERITED_SAMPLE_TIME</code></td><td><code>-1.0</code></td><td>接続元から受け継ぐ</td></tr>
+  <tr><td class="mb-rowlabel"><code>VARIABLE_SAMPLE_TIME</code></td><td><code>-2.0</code></td><td>可変。可変ステップソルバーが必要</td></tr>
+  <tr><td class="mb-rowlabel"><code>FIXED_IN_MINOR_STEP_OFFSET</code></td><td><code>1.0</code></td><td>オフセット欄に入れ、マイナーステップでは値を変えない</td></tr>
+</table>
+
+<ul>
+  <li>離散のオフセットは $0 \le \text{offset} &lt; \text{period}$ とする。実行時刻は $n \cdot \text{period} + \text{offset}$（$n = 0, 1, 2, \dots$）である</li>
+  <li><code>ssSetNumSampleTimes(S, 0)</code> とした場合、エンジンは継承とみなす</li>
+  <li><code>ssSetOffsetTime</code> は、<code>ssSetSampleTime</code> の後に呼ぶ</li>
+</ul>
+
+<h3>マルチレート：1 つのブロックに複数のサンプル時間</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 210" width="880" role="img" aria-label="2 つのサンプル時間を持つ S-Function で ssIsSampleHit が真になる時刻">
+      <defs><marker id="f15-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g stroke="#111110" stroke-width="1.5">
+        <rect x="350" y="12" width="10" height="16" fill="#111110"/>
+        <rect x="560" y="12" width="10" height="16" fill="#ffffff"/>
+        <g fill="#111110">
+          <rect x="345" y="48" width="10" height="24"/><rect x="393" y="48" width="10" height="24"/>
+          <rect x="441" y="48" width="10" height="24"/><rect x="489" y="48" width="10" height="24"/>
+          <rect x="537" y="48" width="10" height="24"/><rect x="585" y="48" width="10" height="24"/>
+          <rect x="633" y="48" width="10" height="24"/><rect x="681" y="48" width="10" height="24"/>
+          <rect x="729" y="48" width="10" height="24"/><rect x="777" y="48" width="10" height="24"/>
+          <rect x="825" y="48" width="10" height="24"/>
+          <rect x="345" y="108" width="10" height="24"/><rect x="585" y="108" width="10" height="24"/>
+          <rect x="825" y="108" width="10" height="24"/>
+        </g>
+        <g fill="#ffffff">
+          <rect x="393" y="108" width="10" height="24"/><rect x="441" y="108" width="10" height="24"/>
+          <rect x="489" y="108" width="10" height="24"/><rect x="537" y="108" width="10" height="24"/>
+          <rect x="633" y="108" width="10" height="24"/><rect x="681" y="108" width="10" height="24"/>
+          <rect x="729" y="108" width="10" height="24"/><rect x="777" y="108" width="10" height="24"/>
+        </g>
+        <line x1="340" y1="160" x2="862" y2="160" stroke-width="2" marker-end="url(#f15-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="368" y="26">true（その周期の処理をする）</text>
+        <text x="578" y="26">false</text>
+        <text x="20" y="80">インデックス 0：周期 0.1 秒</text>
+        <text x="20" y="140">インデックス 1：周期 0.5 秒</text>
+        <g text-anchor="middle"><text x="350" y="180">0</text><text x="590" y="180">0.5</text><text x="830" y="180">1.0</text></g>
+        <text x="866" y="202" text-anchor="end">時刻（秒）</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110">
+        <text x="20" y="62">ssIsSampleHit(S, 0, tid)</text>
+        <text x="20" y="122">ssIsSampleHit(S, 1, tid)</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.15 mdlOutputs(S, tid) は 0.1 秒ごとに呼ばれる。そのたびに ssIsSampleHit で、どの周期の処理をするかを選ぶ</figcaption>
+</figure>
+
+<pre><code class="language-c">/* in mdlInitializeSizes */
+ssSetNumSampleTimes(S, 2);
+
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, 0.1);  ssSetOffsetTime(S, 0, 0.0);   /* fast rate */
+    ssSetSampleTime(S, 1, 0.5);  ssSetOffsetTime(S, 1, 0.0);   /* slow rate */
+}
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    if (ssIsSampleHit(S, 0, tid)) {
+        /* work for every 0.1 s */
+    }
+    if (ssIsSampleHit(S, 1, tid)) {
+        /* work for every 0.5 s; its time is ssGetTaskTime(S, 1) */
+    }
+}</code></pre>
+
+<ul>
+  <li><code>tid</code>（タスク ID）は、いま実行中のタスクを表す。単一レートなら使わないので <code>UNUSED_ARG(tid)</code> と書く</li>
+  <li>連続のサンプル時間は常にインデックス 0 になる。連続タスクかどうかは <code>ssIsSampleHit(S, 0, tid)</code> ではなく <code>ssIsContinuousTask(S, tid)</code> で調べる</li>
+  <li>ポートごとにサンプル時間を持たせる方法もある。<code>ssSetNumSampleTimes(S, PORT_BASED_SAMPLE_TIMES)</code> とし、<code>ssSetInputPortSampleTime</code> などで各ポートに設定する。ブロック単位とポート単位を両方使うときは <code>SS_OPTION_PORT_SAMPLE_TIMES_ASSIGNED</code> を付ける</li>
+</ul>
+
+<h3>時刻を知るマクロ</h3>
+
+<table>
+  <tr><th class="mb-rowlabel">マクロ</th><th>返すもの・使い方</th></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetT(S)</code></td><td>現在のシミュレーション時刻。単一レートのブロック向け。マイナーステップでは前後することがある</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetTaskTime(S, idx)</code></td><td>サンプル時間 idx のタスクの時刻。マルチレートで <code>ssIsSampleHit</code> の中で使う</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssIsMajorTimeStep(S)</code></td><td>メジャーステップなら true（反対は <code>ssIsMinorTimeStep</code>）</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssIsContinuousTask(S, tid)</code></td><td>連続タスクの実行中なら true</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssIsSpecialSampleHit</code></td><td>2 つのレートが同時に当たる時刻の判定（レート間の受け渡し）</td></tr>
+</table>
+
+<h3>可変サンプル時間</h3>
+
+<p>次に実行する時刻を、自分で決める方式である。可変ステップソルバーでだけ使える。</p>
+
+<pre><code class="language-c">/* in mdlInitializeSampleTimes */
+ssSetSampleTime(S, 0, VARIABLE_SAMPLE_TIME);
+ssSetOffsetTime(S, 0, 0.0);
+
+/* called at a major step when the variable sample time has a hit */
+#define MDL_GET_TIME_OF_NEXT_VAR_HIT
+#if defined(MDL_GET_TIME_OF_NEXT_VAR_HIT)
+static void mdlGetTimeOfNextVarHit(SimStruct *S)
+{
+    const real_T *u = ssGetInputPortRealSignal(S, 0);
+    ssSetTNext(S, ssGetT(S) + u[0]);   /* must be later than ssGetT(S): u[0] &gt; 0 */
+}
+#endif</code></pre>
+
+<p>この例は入力 u を読むので、入力ポートを直接フィードスルーとして宣言する。</p>
+
+<!-- ============================================================ -->
+<h2 id="states">状態：連続と離散</h2>
+
+<p>状態は、ブロックが時刻をまたいで覚えている値である。連続状態はソルバーが積分して進め、離散状態は自分で次の値を書いて進める。</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 270" width="880" role="img" aria-label="連続状態と離散状態の更新の流れ">
+      <defs><marker id="f16-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="440" y1="10" x2="440" y2="260" stroke-width="1.5" stroke-dasharray="4 5"/>
+        <rect x="20" y="50" width="180" height="56" stroke-width="3"/>
+        <rect x="240" y="50" width="170" height="56" fill="#111110"/>
+        <rect x="130" y="170" width="180" height="56"/>
+        <line x1="200" y1="78" x2="238" y2="78" marker-end="url(#f16-ah)"/>
+        <line x1="325" y1="106" x2="272" y2="168" marker-end="url(#f16-ah)"/>
+        <line x1="168" y1="170" x2="112" y2="108" marker-end="url(#f16-ah)"/>
+        <rect x="460" y="60" width="110" height="50"/>
+        <rect x="600" y="50" width="130" height="70" stroke-width="3"/>
+        <rect x="760" y="60" width="110" height="50"/>
+        <line x1="570" y1="85" x2="598" y2="85" marker-end="url(#f16-ah)"/>
+        <line x1="730" y1="85" x2="758" y2="85" marker-end="url(#f16-ah)"/>
+        <path d="M815 110 V160 H515 V112" stroke-dasharray="6 4" marker-end="url(#f16-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="220" y="30" font-weight="700" font-size="15">連続状態</text>
+        <text x="665" y="30" font-weight="700" font-size="15">離散状態</text>
+        <text x="110" y="97" font-size="13">微分 dx/dt を書く</text>
+        <text x="325" y="74" fill="#ffffff" font-weight="700">ソルバー</text>
+        <text x="325" y="95" fill="#ffffff" font-size="13">積分して x を進める</text>
+        <text x="220" y="193" font-weight="700">x（連続状態）</text>
+        <text x="515" y="91">x(k)</text>
+        <text x="665" y="103" font-size="13">次の値を計算</text>
+        <text x="815" y="91">x(k+1)</text>
+        <text x="665" y="182" font-size="13">次のサンプル時刻では x(k) として使う</text>
+        <text x="220" y="250" font-size="12.5"><tspan font-family="Ubuntu Mono, monospace">ssGetdX(S)</tspan> に書き、<tspan font-family="Ubuntu Mono, monospace">ssGetContStates(S)</tspan> を読む</text>
+        <text x="665" y="244" font-size="12.5">または DWork（<tspan font-family="Ubuntu Mono, monospace">SS_DWORK_USED_AS_DSTATE</tspan>）</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="110" y="75" font-weight="700" font-size="14">mdlDerivatives</text>
+        <text x="220" y="214">ssGetContStates(S)</text>
+        <text x="665" y="80" font-weight="700" font-size="14">mdlUpdate</text>
+        <text x="665" y="222" font-size="12.5">ssGetRealDiscStates(S)</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.16 連続状態は「微分を書けばソルバーが進める」。離散状態は「次の値を自分で書く」</figcaption>
+</figure>
+
+<table>
+  <tr><th class="mb-rowlabel">すること</th><th>連続状態</th><th>離散状態</th></tr>
+  <tr><td class="mb-rowlabel">数を宣言する</td><td><code>ssSetNumContStates</code></td><td><code>ssSetNumDiscStates</code></td></tr>
+  <tr><td class="mb-rowlabel">値を読む</td><td><code>ssGetContStates</code></td><td><code>ssGetRealDiscStates</code></td></tr>
+  <tr><td class="mb-rowlabel">進める</td><td><code>mdlDerivatives</code> で <code>ssGetdX</code> に書く</td><td><code>mdlUpdate</code> で次の値を書く</td></tr>
+  <tr><td class="mb-rowlabel">初期値を入れる</td><td><code>mdlInitializeConditions</code></td><td><code>mdlInitializeConditions</code></td></tr>
+</table>
+
+<ul>
+  <li><code>ssGetdX</code> のポインタは、ソルバーの計算段階ごとに変わる。保存せず、毎回取り出す</li>
+  <li><code>mdlInitializeConditions</code> は開始時に加え、「状態をリセットする」設定のイネーブルサブシステムが再開するときにも呼ばれる。開始時かどうかは <code>ssIsFirstInitCond(S)</code> で分かる</li>
+  <li>離散状態は DWork でも持てる。型や名前を付けられる利点がある（<a href="#work">ワークベクトル</a>）</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="params">パラメータ</h2>
+
+<p>
+パラメータは、ダイアログの S-function parameters 欄にカンマ区切りで書いた値である。
+コードからは <code>ssGetSFcnParam(S, i)</code> で、MATLAB の配列（<code>const mxArray *</code>）として読む。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 290" width="880" role="img" aria-label="ダイアログのパラメータがコールバックに届くまで">
+      <defs><marker id="f17-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="20" y="40" width="330" height="34" stroke-width="3"/>
+        <line x1="60" y1="74" x2="60" y2="230"/>
+        <line x1="60" y1="118" x2="88" y2="118" marker-end="url(#f17-ah)"/>
+        <line x1="60" y1="174" x2="88" y2="174" marker-end="url(#f17-ah)"/>
+        <line x1="60" y1="230" x2="88" y2="230" marker-end="url(#f17-ah)"/>
+        <rect x="90" y="100" width="270" height="36"/>
+        <rect x="90" y="156" width="270" height="36"/>
+        <rect x="90" y="212" width="270" height="36"/>
+        <line x1="360" y1="174" x2="468" y2="70" marker-end="url(#f17-ah)"/>
+        <rect x="470" y="30" width="390" height="64" stroke-width="3"/>
+        <rect x="470" y="122" width="390" height="64"/>
+        <rect x="470" y="214" width="390" height="64"/>
+        <line x1="665" y1="94" x2="665" y2="120" marker-end="url(#f17-ah)"/>
+        <line x1="665" y1="186" x2="665" y2="212" marker-end="url(#f17-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="20" y="30">S-function parameters 欄</text>
+        <text x="402" y="112" text-anchor="middle">読む</text>
+        <g text-anchor="middle">
+          <text x="665" y="80">値が正しいかを調べる</text>
+          <text x="665" y="172">使いやすい形に変えてワークに保存する</text>
+          <text x="665" y="264">ssGetSFcnParam かワークから読む</text>
+        </g>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110">
+        <text x="32" y="63" font-size="14">2.5, [1 2 3], 'abc'</text>
+        <text x="100" y="123">ssGetSFcnParam(S, 0)</text>
+        <text x="100" y="179">ssGetSFcnParam(S, 1)</text>
+        <text x="100" y="235">ssGetSFcnParam(S, 2)</text>
+        <text x="350" y="123" text-anchor="end">2.5</text>
+        <text x="350" y="179" text-anchor="end">[1 2 3]</text>
+        <text x="350" y="235" text-anchor="end">'abc'</text>
+        <g text-anchor="middle" font-weight="700" font-size="14">
+          <text x="665" y="58">mdlCheckParameters</text>
+          <text x="665" y="150">mdlProcessParameters</text>
+          <text x="665" y="242">mdlOutputs<tspan font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-weight="400"> など</tspan></text>
+        </g>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.17 パラメータの流れ。開始時は mdlInitializeSizes から検査を自分で呼ぶ。実行中に値が変わると、エンジンが検査、変換の順に呼ぶ</figcaption>
+</figure>
+
+<pre><code class="language-c">const mxArray *p = ssGetSFcnParam(S, 1);          /* 2nd value: [1 2 3]   */
+size_t         n = mxGetNumberOfElements(p);      /* 3                    */
+const real_T  *v = mxGetPr(p);                    /* v[0], v[1], v[2]     */
+real_T         k = mxGetPr(ssGetSFcnParam(S, 0))[0];   /* scalar 2.5     */</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">調整可能性</th><th>シミュレーション中の変更</th><th>使いどころ</th></tr>
+  <tr><td class="mb-rowlabel"><code>SS_PRM_TUNABLE</code></td><td>できる（コード生成後も）</td><td>対応するランタイムパラメータの登録が要る</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_PRM_SIM_ONLY_TUNABLE</code></td><td>できる（シミュレーションだけ）</td><td>ゲインなど、試行錯誤で変える値</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_PRM_NOT_TUNABLE</code></td><td>できない</td><td>サンプル時間、配列の長さなど形を決める値</td></tr>
+</table>
+
+<ul>
+  <li>調整可能性は <code>mdlInitializeSizes</code> で <code>ssSetSFcnParamTunable(S, i, …)</code> により全パラメータについて宣言する。既定では調整可能だが、宣言しないと「S-Function の更新が必要」という診断が出る</li>
+  <li><code>mdlCheckParameters</code> はシミュレーション中に値が変わったときに呼ばれる。<code>#if defined(MATLAB_MEX_FILE)</code> の中に書き、ワーク・状態・入出力にはアクセスしない</li>
+  <li><code>mdlProcessParameters</code> は検査に通った後、ループの先頭で呼ばれる。シミュレーション専用で、Simulink Coder が生成するコードからは呼ばれない</li>
+  <li>ランタイムパラメータ（コード生成でも調整できるパラメータ）は、<code>mdlSetWorkWidths</code> で <code>ssRegAllTunableParamsAsRunTimeParams(S, names)</code> を呼ぶと一括で登録できる。<code>names</code> はシミュレーション中ずっと残るメモリに置く</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="work">ワークベクトル</h2>
+
+<p>
+ワークベクトルは、ブロックごとにエンジンが用意する作業用メモリである。
+時刻をまたいで覚えておきたい値や、確保したメモリのポインタはここに置く。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 250" width="880" role="img" aria-label="static 変数とワークベクトルの違い">
+      <defs><marker id="f18-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="440" y1="10" x2="440" y2="240" stroke-width="1.5" stroke-dasharray="4 5"/>
+        <rect x="20" y="50" width="110" height="44" stroke-width="3"/>
+        <rect x="20" y="150" width="110" height="44" stroke-width="3"/>
+        <rect x="230" y="92" width="180" height="60" fill="#111110"/>
+        <line x1="130" y1="72" x2="228" y2="108" marker-end="url(#f18-ah)"/>
+        <line x1="130" y1="172" x2="228" y2="136" marker-end="url(#f18-ah)"/>
+        <rect x="460" y="50" width="110" height="44" stroke-width="3"/>
+        <rect x="460" y="150" width="110" height="44" stroke-width="3"/>
+        <rect x="660" y="50" width="200" height="44"/>
+        <rect x="660" y="150" width="200" height="44"/>
+        <line x1="570" y1="72" x2="658" y2="72" marker-end="url(#f18-ah)"/>
+        <line x1="570" y1="172" x2="658" y2="172" marker-end="url(#f18-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="220" y="30" font-weight="700" font-size="15">static 変数（使わない）</text>
+        <text x="660" y="30" font-weight="700" font-size="15">ワークベクトル（使う）</text>
+        <text x="75" y="77">ブロック A</text>
+        <text x="75" y="177">ブロック B</text>
+        <text x="320" y="142" fill="#ffffff" font-size="12.5">MEX 全体で 1 つ</text>
+        <text x="220" y="228" font-size="13">A と B が同じ x を上書きし合う</text>
+        <text x="515" y="77">ブロック A</text>
+        <text x="515" y="177">ブロック B</text>
+        <text x="760" y="77">A 専用の DWork</text>
+        <text x="760" y="177">B 専用の DWork</text>
+        <text x="660" y="228" font-size="13">SimStruct ごとに別のメモリ</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="14" fill="#ffffff" text-anchor="middle">
+        <text x="320" y="120">static real_T x;</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.18 static 変数は、同じ S-Function を使う全ブロックで共有される。MEX がメモリに残る限り、前回のシミュレーションの値も残る</figcaption>
+</figure>
+
+<table>
+  <tr><th class="mb-rowlabel">種類</th><th>宣言／取得</th><th>用途</th></tr>
+  <tr><td class="mb-rowlabel">DWork</td><td><code>ssSetNumDWork</code> ／ <code>ssGetDWork(S, i)</code>（<code>void *</code>）</td><td>型・幅・名前・用途を指定できる。複数持てる。迷ったらこれ</td></tr>
+  <tr><td class="mb-rowlabel">RWork</td><td><code>ssSetNumRWork</code> ／ <code>ssGetRWork</code>（<code>real_T *</code>）</td><td>実数の作業領域。0 で初期化される</td></tr>
+  <tr><td class="mb-rowlabel">IWork</td><td><code>ssSetNumIWork</code> ／ <code>ssGetIWork</code>（<code>int_T *</code>）</td><td>整数の作業領域</td></tr>
+  <tr><td class="mb-rowlabel">PWork</td><td><code>ssSetNumPWork</code> ／ <code>ssGetPWork</code>（<code>void **</code>）</td><td>自分で確保したメモリやファイルなどのポインタ。NULL で初期化される</td></tr>
+  <tr><td class="mb-rowlabel">モード</td><td><code>ssSetNumModes</code> ／ <code>ssGetModeVector</code>（<code>int_T *</code>）</td><td>動作の場合分け（<a href="#zc">ゼロクロッシング</a>と組で使う）</td></tr>
+  <tr><td class="mb-rowlabel">ゼロクロッシング</td><td><code>ssSetNumNonsampledZCs</code> ／ <code>ssGetNonsampledZCs</code>（<code>real_T *</code>）</td><td>符号の変化をソルバーに探させる信号</td></tr>
+</table>
+
+<ul>
+  <li>RWork、IWork、PWork、モードは各 1 本しか持てず、生成コードでの名前も付けられない。新しく書くなら DWork を使う</li>
+  <li>数を後で決めるときは <code>mdlInitializeSizes</code> で <code>DYNAMICALLY_SIZED</code> にし、<code>mdlSetWorkWidths</code> で確定する。<code>mdlSetWorkWidths</code> を使うなら、ワークベクトルはすべて <code>DYNAMICALLY_SIZED</code> にする</li>
+  <li>DWork のメモリはエンジンが管理する。<code>mdlTerminate</code> で解放するコードは要らない</li>
+</ul>
+
+<h3>DWork の宣言と使い方</h3>
+
+<pre><code class="language-c">/* in mdlInitializeSizes: one DWork of 1 double, used as a discrete state */
+ssSetNumDWork(S, 1);
+ssSetDWorkWidth(S, 0, 1);
+ssSetDWorkDataType(S, 0, SS_DOUBLE);
+ssSetDWorkName(S, 0, "x");                       /* persistent string */
+ssSetDWorkUsageType(S, 0, SS_DWORK_USED_AS_DSTATE);
+
+/* in any run-time callback */
+real_T *x = (real_T *) ssGetDWork(S, 0);</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">用途（<code>ssSetDWorkUsageType</code>）</th><th>意味</th></tr>
+  <tr><td class="mb-rowlabel"><code>SS_DWORK_USED_AS_DWORK</code></td><td>一般の作業領域（既定）</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_DWORK_USED_AS_DSTATE</code></td><td>離散状態として使う</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_DWORK_USED_AS_SCRATCH</code></td><td>一時的な計算用（値を保持しない）</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_DWORK_USED_AS_MODE</code></td><td>モードベクトルとして使う</td></tr>
+</table>
+
+<h3>PWork：確保したメモリの置き場</h3>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 210" width="880" role="img" aria-label="PWork に置いたメモリの確保から解放まで">
+      <defs><marker id="f19-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="150" y="30" width="580" height="28" fill="#111110"/>
+        <line x1="150" y1="58" x2="150" y2="90" stroke-dasharray="5 4" stroke-width="1.5"/>
+        <line x1="730" y1="58" x2="730" y2="90" stroke-dasharray="5 4" stroke-width="1.5"/>
+        <rect x="20" y="90" width="260" height="100" stroke-width="3"/>
+        <rect x="310" y="90" width="260" height="100"/>
+        <rect x="600" y="90" width="260" height="100" stroke-width="3"/>
+        <line x1="280" y1="140" x2="308" y2="140" marker-end="url(#f19-ah)"/>
+        <line x1="570" y1="140" x2="598" y2="140" marker-end="url(#f19-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13.5" fill="#111110" text-anchor="middle">
+        <text x="440" y="49" fill="#ffffff" font-weight="700">確保されている期間（ブロックごとに 1 組）</text>
+        <text x="150" y="182" font-size="12.5">確保して PWork に置く</text>
+        <text x="440" y="182" font-size="12.5">取り出して使う</text>
+        <text x="730" y="182" font-size="12.5">解放して NULL に戻す</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="12.5" fill="#111110" text-anchor="middle">
+        <text x="150" y="115" font-weight="700" font-size="14">mdlStart</text>
+        <text x="150" y="140">p = calloc(…);</text>
+        <text x="150" y="160">ssSetPWorkValue(S, 0, p);</text>
+        <text x="440" y="115" font-weight="700" font-size="14">mdlOutputs / mdlUpdate</text>
+        <text x="440" y="150">p = ssGetPWorkValue(S, 0);</text>
+        <text x="730" y="115" font-weight="700" font-size="14">mdlTerminate</text>
+        <text x="730" y="140">free(p);</text>
+        <text x="730" y="160">ssSetPWorkValue(S, 0, NULL);</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.19 PWork の一生。mdlTerminate は PWork に置いたメモリを必ず解放する</figcaption>
+</figure>
+
+<ul>
+  <li>確保には <code>mxCalloc</code> ではなく標準ライブラリの <code>calloc</code> を使い、失敗を自分で調べる（<code>mxCalloc</code> は失敗時に例外で抜けるため）</li>
+  <li><code>mdlTerminate</code> では NULL かどうかを確かめてから解放する。<code>SS_OPTION_CALL_TERMINATE_ON_EXIT</code> を付けた場合など、確保前に呼ばれることがある</li>
+  <li>PWork を使うブロックは、オペレーティングポイント（ある時刻の状態一式）を既定の方法で保存できない。<code>ssSetOperatingPointCompliance</code> で扱いを宣言する（<a href="#errors">後述</a>）</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="zc">ゼロクロッシングとモード</h2>
+
+<p>
+入力がしきい値をまたぐ瞬間に動作が切り替わるブロックでは、切り替わりの時刻を正確に捉えたい。
+ゼロクロッシング検出は、符号が変わる時刻を可変ステップソルバーに探させ、その時刻にステップを置く仕組みである。
+</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 260" width="880" role="img" aria-label="ゼロクロッシング検出の有無による切り替え時刻の違い">
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="440" y1="10" x2="440" y2="250" stroke-width="1.5" stroke-dasharray="4 5"/>
+        <line x1="30" y1="150" x2="410" y2="150" stroke-width="1.5"/>
+        <line x1="40" y1="80" x2="400" y2="220"/>
+        <line x1="220" y1="60" x2="220" y2="220" stroke-dasharray="4 4" stroke-width="1"/>
+        <circle cx="220" cy="150" r="6" fill="#ffffff"/>
+        <circle cx="40" cy="80" r="6" fill="#111110"/>
+        <circle cx="160" cy="126.7" r="6" fill="#111110"/>
+        <circle cx="280" cy="173.3" r="9" fill="#111110"/>
+        <circle cx="400" cy="220" r="6" fill="#111110"/>
+        <line x1="470" y1="150" x2="850" y2="150" stroke-width="1.5"/>
+        <line x1="480" y1="80" x2="840" y2="220"/>
+        <circle cx="480" cy="80" r="6" fill="#111110"/>
+        <circle cx="600" cy="126.7" r="6" fill="#111110"/>
+        <circle cx="660" cy="150" r="9" fill="#111110"/>
+        <circle cx="720" cy="173.3" r="6" fill="#111110"/>
+        <circle cx="840" cy="220" r="6" fill="#111110"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110">
+        <text x="220" y="30" text-anchor="middle" font-weight="700" font-size="15">検出なし</text>
+        <text x="660" y="30" text-anchor="middle" font-weight="700" font-size="15">検出あり</text>
+        <text x="14" y="154" font-size="12">0</text>
+        <text x="454" y="154" font-size="12">0</text>
+        <text x="210" y="178" text-anchor="end">本当の切り替わり</text>
+        <text x="294" y="172">ここで気づく</text>
+        <text x="674" y="140">ここにステップを置く</text>
+        <text x="220" y="246" text-anchor="middle">切り替えが最大 1 ステップ遅れる</text>
+        <text x="660" y="246" text-anchor="middle">ソルバーが交点を探して時刻を合わせる</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.20 斜線はゼロクロッシング信号（例：u − しきい値）、黒丸はメジャーステップ。符号が変わった区間をソルバーが絞り込む</figcaption>
+</figure>
+
+<p>
+使うものは 2 組である。ゼロクロッシング信号（<code>ssSetNumNonsampledZCs</code>、<code>ssGetNonsampledZCs</code>）と、
+いまどちらの動作かを覚えるモードベクトル（<code>ssSetNumModes</code>、<code>ssGetModeVector</code>）である。
+サンプル時間は連続（<code>CONTINUOUS_SAMPLE_TIME</code>）にする。
+</p>
+
+<pre><code class="language-c">#define THRESHOLD 0.0
+
+/* in mdlInitializeSizes */
+ssSetNumNonsampledZCs(S, 1);
+ssSetNumModes(S, 1);
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const real_T *u    = ssGetInputPortRealSignal(S, 0);
+    real_T       *y    = ssGetOutputPortRealSignal(S, 0);
+    int_T        *mode = ssGetModeVector(S);
+    UNUSED_ARG(tid);
+    if (ssIsModeUpdateTimeStep(S)) {          /* change the mode only here */
+        mode[0] = (u[0] &gt;= THRESHOLD);
+    }
+    y[0] = mode[0] ? 1.0 : 0.0;
+}
+
+#define MDL_ZERO_CROSSINGS
+#if defined(MDL_ZERO_CROSSINGS)
+static void mdlZeroCrossings(SimStruct *S)
+{
+    const real_T *u  = ssGetInputPortRealSignal(S, 0);
+    real_T       *zc = ssGetNonsampledZCs(S);
+    zc[0] = u[0] - THRESHOLD;                 /* the solver watches its sign */
+}
+#endif</code></pre>
+
+<ul>
+  <li>モードは、モードを更新してよいステップ（<code>ssIsModeUpdateTimeStep</code> が true）でだけ変える。マイナーステップでモードが揺れると、ソルバーが交点を探せない</li>
+  <li>モードベクトルの初期値は 0 である。別の値にしたいときは <code>mdlInitializeConditions</code> で入れる</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="errors">エラー処理とオプション</h2>
+
+<h3>エラーを報告する</h3>
+
+<ol>
+  <li>コールバックの中で異常を見つけたら、<code>ssSetErrorStatus(S, msg)</code> を呼ぶ</li>
+  <li>すぐに <code>return</code> する</li>
+  <li>エンジンはそのコールバックが戻った時点でシミュレーションを止め、<code>msg</code> を表示する</li>
+</ol>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 230" width="880" role="img" aria-label="エラーメッセージの文字列を置く場所による違い">
+      <defs><marker id="f21-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <line x1="440" y1="10" x2="440" y2="220" stroke-width="1.5" stroke-dasharray="4 5"/>
+        <rect x="30" y="80" width="160" height="80" stroke-width="3"/>
+        <rect x="250" y="80" width="160" height="80" stroke-dasharray="6 5"/>
+        <line x1="190" y1="120" x2="248" y2="120" marker-end="url(#f21-ah)"/>
+        <rect x="470" y="80" width="160" height="80" stroke-width="3"/>
+        <rect x="690" y="80" width="160" height="80" stroke-width="3"/>
+        <line x1="630" y1="120" x2="688" y2="120" marker-end="url(#f21-ah)"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="220" y="30" font-weight="700" font-size="15">関数内のローカル配列（不可）</text>
+        <text x="660" y="30" font-weight="700" font-size="15">static 配列・文字列リテラル（可）</text>
+        <text x="110" y="110">戻る前</text>
+        <text x="110" y="135">メッセージがある</text>
+        <text x="330" y="110">戻った後</text>
+        <text x="330" y="135">領域が消えている</text>
+        <text x="219" y="112" font-size="12">return</text>
+        <text x="550" y="110">戻る前</text>
+        <text x="550" y="135">メッセージがある</text>
+        <text x="770" y="110">戻った後</text>
+        <text x="770" y="135">そのまま残る</text>
+        <text x="659" y="112" font-size="12">return</text>
+        <text x="220" y="196">エンジンが読むときには壊れている</text>
+        <text x="660" y="196">エンジンが後から読んでも正しい</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="13" fill="#111110" text-anchor="middle">
+        <text x="220" y="58">char msg[256];</text>
+        <text x="660" y="58">static char msg[256];</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.21 エンジンはコールバックが戻った後でメッセージを読む。だから msg は関数の外でも残るメモリに置く</figcaption>
+</figure>
+
+<pre><code class="language-c">static char msg[256];                               /* persists after return */
+
+if (width &gt; 8) {
+    sprintf(msg, "Input width %d is too large (max 8).", (int) width);
+    ssSetErrorStatus(S, msg);
+    return;
+}</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">マクロ</th><th>働き</th></tr>
+  <tr><td class="mb-rowlabel"><code>ssSetErrorStatus(S, msg)</code></td><td>エラーを報告する。戻った後にシミュレーションが止まる</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssGetErrorStatus(S)</code></td><td>報告済みのエラーメッセージを返す（なければ NULL）</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssSetLocalErrorStatus</code></td><td>並列実行するときに使うスレッド安全な版</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssWarning(S, msg)</code></td><td>警告を出す。シミュレーションは続く</td></tr>
+  <tr><td class="mb-rowlabel"><code>ssPrintf(fmt, …)</code></td><td>コマンドウィンドウに表示する（Simulink では <code>mexPrintf</code> になる）</td></tr>
+</table>
+
+<p>
+<code>mexErrMsgTxt</code> も使えるが、例外処理を使うので呼び出しのたびに余計な負荷がかかる。<code>ssSetErrorStatus</code> は例外を使わない。
+</p>
+
+<h3>ssSetOptions：動作オプション</h3>
+
+<p><code>mdlInitializeSizes</code> で、<code>SS_OPTION_…</code> をビット和 <code>|</code> でまとめて指定する。</p>
+
+<table>
+  <tr><th class="mb-rowlabel">オプション</th><th>意味</th></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_EXCEPTION_FREE_CODE</code></td><td>例外で抜ける関数（<code>mexErrMsgTxt</code>、<code>mxCalloc</code> など）を一切使わないと宣言し、速くする</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_RUNTIME_EXCEPTION_FREE_CODE</code></td><td>同じ宣言を実行時のコールバック（<code>mdlOutputs</code> など）に限って行う</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_CALL_TERMINATE_ON_EXIT</code></td><td><code>mdlInitializeSizes</code> が呼ばれたら、ブロック破棄の前に必ず <code>mdlTerminate</code> を呼ぶ</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_DISALLOW_CONSTANT_SAMPLE_TIME</code></td><td>定数（Inf）のサンプル時間を継承しない</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_PORT_SAMPLE_TIMES_ASSIGNED</code></td><td>ブロック単位とポート単位のサンプル時間を併用する</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_ALLOW_PARTIAL_DIMENSIONS_CALL</code></td><td>次元が一部しか分からなくても次元設定のコールバックを呼ばせる</td></tr>
+  <tr><td class="mb-rowlabel"><code>SS_OPTION_ALLOW_CONSTANT_PORT_SAMPLE_TIME</code></td><td>ポートに定数（Inf）のサンプル時間を許す</td></tr>
+</table>
+
+<p>
+ほかに次のオプションがある（意味は <a href="https://www.mathworks.com/help/simulink/sfg/sssetoptions.html">ssSetOptions</a> の各リンク先を参照）。
+<span class="mb-chip">ALLOW_INPUT_SCALAR_EXPANSION</span>
+<span class="mb-chip">ALLOW_PORT_SAMPLE_TIME_IN_TRIGSS</span>
+<span class="mb-chip">ASYNCHRONOUS</span>
+<span class="mb-chip">ASYNC_RATE_TRANSITION</span>
+<span class="mb-chip">CAN_BE_CALLED_CONDITIONALLY</span>
+<span class="mb-chip">DISCRETE_VALUED_OUTPUT</span>
+<span class="mb-chip">FORCE_NONINLINED_FCNCALL</span>
+<span class="mb-chip">NONVOLATILE</span>
+<span class="mb-chip">PLACE_ASAP</span>
+<span class="mb-chip">REQ_INPUT_SAMPLE_TIME_MATCH</span>
+<span class="mb-chip">SFUNCTION_INLINED_FOR_RTW</span>
+<span class="mb-chip">SIM_VIEWING_DEVICE</span>
+<span class="mb-chip">SUPPORTS_ALIAS_DATA_TYPES</span>
+<span class="mb-chip">USE_TLC_WITH_ACCELERATOR</span>
+<span class="mb-chip">WORKS_WITH_CODE_REUSE</span>
+（いずれも先頭に <code>SS_OPTION_</code> が付く）
+</p>
+
+<h3>オペレーティングポイントへの対応</h3>
+
+<p>
+オペレーティングポイントは、ある時刻のモデルの状態一式である。保存して、後でその時刻から再開できる。
+S-Function は、自分の状態をどう保存するかを <code>ssSetOperatingPointCompliance(S, 値)</code> で宣言する（R2019a より前の名前は <code>ssSetSimStateCompliance</code>）。
+</p>
+
+<table>
+  <tr><th class="mb-rowlabel">値</th><th>保存・復元の内容</th></tr>
+  <tr><td class="mb-rowlabel"><code>USE_DEFAULT_OPERATING_POINT</code></td><td>連続状態、DWork（スクラッチ以外。RWork・IWork・モードを含む）、ゼロクロッシング信号を保存する</td></tr>
+  <tr><td class="mb-rowlabel"><code>USE_EMPTY_OPERATING_POINT</code></td><td>何も保存しない。状態やゼロクロッシングを持つブロックでは使えない</td></tr>
+  <tr><td class="mb-rowlabel"><code>USE_CUSTOM_OPERATING_POINT</code></td><td><code>mdlGetOperatingPoint</code> と <code>mdlSetOperatingPoint</code> を自分で書く。PWork や実行中に変わる static 変数を使う場合に必要</td></tr>
+  <tr><td class="mb-rowlabel"><code>DISALLOW_OPERATING_POINT</code></td><td>保存・復元しようとするとエラーにする</td></tr>
+  <tr><td class="mb-rowlabel"><code>OPERATING_POINT_COMPLIANCE_UNKNOWN</code></td><td>宣言しなかったときの値。既定の方法で保存し警告を出す。PWork があるとエラーになる</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="examples">実例：4 つの S-Function</h2>
+
+<p>ここまでの部品を組み合わせた 4 つの例を示す。後の例ほど使う仕組みが増える。</p>
+
+<figure class="mb-figure">
+  <div class="mb-figure-frame">
+    <svg viewBox="0 0 880 400" width="880" role="img" aria-label="4 つの実例の構造">
+      <defs><marker id="f22-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111110"/></marker></defs>
+      <g fill="none" stroke="#111110" stroke-width="2">
+        <rect x="10" y="10" width="425" height="185"/>
+        <rect x="445" y="10" width="425" height="185"/>
+        <rect x="10" y="205" width="425" height="185"/>
+        <rect x="445" y="205" width="425" height="185"/>
+        <line x1="40" y1="95" x2="148" y2="95" marker-end="url(#f22-ah)"/>
+        <rect x="150" y="60" width="150" height="70" stroke-width="3"/>
+        <line x1="300" y1="95" x2="408" y2="95" marker-end="url(#f22-ah)"/>
+        <line x1="475" y1="95" x2="583" y2="95" marker-end="url(#f22-ah)"/>
+        <rect x="585" y="60" width="150" height="70" stroke-width="3"/>
+        <line x1="735" y1="95" x2="843" y2="95" marker-end="url(#f22-ah)"/>
+        <circle cx="712" cy="78" r="10" stroke-width="1.5"/>
+        <path d="M712 78 V71 M712 78 H718" stroke-width="1.5"/>
+        <line x1="40" y1="290" x2="148" y2="290" marker-end="url(#f22-ah)"/>
+        <rect x="150" y="255" width="150" height="70" stroke-width="3"/>
+        <line x1="300" y1="290" x2="408" y2="290" marker-end="url(#f22-ah)"/>
+        <line x1="475" y1="290" x2="583" y2="290" marker-end="url(#f22-ah)"/>
+        <rect x="585" y="255" width="150" height="70" stroke-width="3"/>
+        <line x1="735" y1="290" x2="843" y2="290" marker-end="url(#f22-ah)"/>
+        <g stroke-width="1.5">
+          <rect x="605" y="280" width="110" height="20"/>
+          <path d="M627 280 V300 M649 280 V300 M671 280 V300 M693 280 V300"/>
+          <rect x="649" y="280" width="22" height="20" fill="#111110"/>
+        </g>
+        <circle cx="712" cy="273" r="10" stroke-width="1.5"/>
+        <path d="M712 273 V266 M712 273 H718" stroke-width="1.5"/>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="14" fill="#111110" text-anchor="middle">
+        <text x="56" y="87">u</text><text x="390" y="87">y</text>
+        <text x="491" y="87">u</text><text x="825" y="87">y</text>
+        <text x="56" y="282">u</text><text x="390" y="282">y</text>
+        <text x="491" y="282">u</text><text x="825" y="282">y</text>
+        <text x="225" y="102" font-size="16">y = k・u</text>
+        <text x="650" y="92" font-size="14">x += Ts・u</text>
+        <text x="650" y="114" font-size="13">y = x</text>
+        <text x="225" y="287" font-size="14">T・dx/dt = u − x</text>
+        <text x="225" y="309" font-size="13">y = x</text>
+        <text x="660" y="318" font-size="12">N 個のリングバッファ</text>
+      </g>
+      <g font-family="Ubuntu Sans, Noto Sans JP, sans-serif" font-size="12.5" fill="#111110">
+        <text x="25" y="155">パラメータ 1 個・幅は自動・サンプル時間は継承</text>
+        <text x="25" y="175">直接フィードスルーあり</text>
+        <text x="460" y="155">離散サンプル時間・DWork に離散状態</text>
+        <text x="460" y="175">mdlUpdate・直接フィードスルーなし</text>
+        <text x="25" y="350">連続サンプル時間・連続状態</text>
+        <text x="25" y="370">mdlDerivatives・mdlInitializeConditions</text>
+        <text x="460" y="350">PWork に C の構造体・mdlStart で確保</text>
+        <text x="460" y="370">mdlTerminate で解放・mdlUpdate</text>
+      </g>
+      <g font-family="Ubuntu Mono, monospace" font-size="15" fill="#111110" font-weight="700">
+        <text x="25" y="36">A  sfun_gain.c</text>
+        <text x="460" y="36">B  sfun_dint.c</text>
+        <text x="25" y="231">C  sfun_lag.c</text>
+        <text x="460" y="231">D  sfun_delayn.c</text>
+      </g>
+    </svg>
+  </div>
+  <figcaption>fig.22 4 つの例の構造。時計の印は離散サンプル時間を表す</figcaption>
+</figure>
+
+<h3>A　sfun_gain.c：ゲイン（パラメータと動的な幅）</h3>
+
+<p>$\boldsymbol{y} = k\,\boldsymbol{u}$ を計算する。$k$ はダイアログで指定し、シミュレーション中も変えられる。入力の幅は接続から決まる。</p>
+
+<pre><code class="language-c">/* sfun_gain.c : y = k * u   (k = S-function parameter 1) */
+#define S_FUNCTION_NAME  sfun_gain
+#define S_FUNCTION_LEVEL 2
+#include "simstruc.h"
+
+#define K_PARAM(S) ssGetSFcnParam(S, 0)
+
+/* ---- parameter check: simulation only ---- */
+#define MDL_CHECK_PARAMETERS
+#if defined(MDL_CHECK_PARAMETERS) &amp;&amp; defined(MATLAB_MEX_FILE)
+static void mdlCheckParameters(SimStruct *S)
+{
+    const mxArray *k = K_PARAM(S);
+    if (!mxIsDouble(k) || mxIsComplex(k) || mxGetNumberOfElements(k) != 1) {
+        ssSetErrorStatus(S, "sfun_gain: k must be a real double scalar.");
+    }
+}
+#endif
+
+static void mdlInitializeSizes(SimStruct *S)
+{
+    ssSetNumSFcnParams(S, 1);
+#if defined(MATLAB_MEX_FILE)
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) {
+        return;                                  /* Simulink reports the mismatch */
+    }
+    mdlCheckParameters(S);
+    if (ssGetErrorStatus(S) != NULL) {
+        return;
+    }
+#endif
+    ssSetSFcnParamTunable(S, 0, SS_PRM_SIM_ONLY_TUNABLE);
+
+    ssSetNumContStates(S, 0);
+    ssSetNumDiscStates(S, 0);
+
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, DYNAMICALLY_SIZED);
+    ssSetInputPortDirectFeedThrough(S, 0, 1);    /* y uses u */
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, DYNAMICALLY_SIZED);
+
+    ssSetNumSampleTimes(S, 1);
+    ssSetOperatingPointCompliance(S, USE_DEFAULT_OPERATING_POINT);
+    ssSetOptions(S, SS_OPTION_EXCEPTION_FREE_CODE);
+}
+
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, INHERITED_SAMPLE_TIME);
+    ssSetOffsetTime(S, 0, 0.0);
+}
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const real_T *u = ssGetInputPortRealSignal(S, 0);
+    real_T       *y = ssGetOutputPortRealSignal(S, 0);
+    int_T         n = ssGetOutputPortWidth(S, 0);
+    real_T        k = mxGetPr(K_PARAM(S))[0];
+    int_T         i;
+    UNUSED_ARG(tid);
+    for (i = 0; i &lt; n; i++) {
+        y[i] = k * u[i];
+    }
+}
+
+static void mdlTerminate(SimStruct *S)
+{
+    UNUSED_ARG(S);
+}
+
+#ifdef MATLAB_MEX_FILE
+#include "simulink.c"
+#else
+#include "cg_sfun.h"
+#endif</code></pre>
+
+<h3>B　sfun_dint.c：離散積分器（DWork と mdlUpdate）</h3>
+
+<p>
+前進オイラー法で $x_{k+1} = x_k + T_s u_k$、$y_k = x_k$ を計算する。
+出力は u を読まないので直接フィードスルーなしである。状態は DWork に置く。
+</p>
+
+<pre><code class="language-c">/* sfun_dint.c : discrete integrator (forward Euler)
+ *   x[k+1] = x[k] + Ts * u[k],   y[k] = x[k]
+ *   parameters: Ts (sample time > 0), x0 (initial state)      */
+#define S_FUNCTION_NAME  sfun_dint
+#define S_FUNCTION_LEVEL 2
+#include "simstruc.h"
+
+#define TS_PARAM(S) ssGetSFcnParam(S, 0)
+#define X0_PARAM(S) ssGetSFcnParam(S, 1)
+#define NUM_PARAMS  2
+
+#define MDL_CHECK_PARAMETERS
+#if defined(MDL_CHECK_PARAMETERS) &amp;&amp; defined(MATLAB_MEX_FILE)
+static int_T isRealScalar(const mxArray *p)
+{
+    return mxIsDouble(p) &amp;&amp; !mxIsComplex(p) &amp;&amp; mxGetNumberOfElements(p) == 1;
+}
+
+static void mdlCheckParameters(SimStruct *S)
+{
+    if (!isRealScalar(TS_PARAM(S)) || mxGetPr(TS_PARAM(S))[0] &lt;= 0.0) {
+        ssSetErrorStatus(S, "sfun_dint: Ts must be a positive scalar.");
+        return;
+    }
+    if (!isRealScalar(X0_PARAM(S))) {
+        ssSetErrorStatus(S, "sfun_dint: x0 must be a real scalar.");
+        return;
+    }
+}
+#endif
+
+static void mdlInitializeSizes(SimStruct *S)
+{
+    ssSetNumSFcnParams(S, NUM_PARAMS);
+#if defined(MATLAB_MEX_FILE)
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) return;
+    mdlCheckParameters(S);
+    if (ssGetErrorStatus(S) != NULL) return;
+#endif
+    ssSetSFcnParamTunable(S, 0, SS_PRM_NOT_TUNABLE);   /* Ts */
+    ssSetSFcnParamTunable(S, 1, SS_PRM_NOT_TUNABLE);   /* x0 */
+
+    ssSetNumContStates(S, 0);
+    ssSetNumDiscStates(S, 0);                  /* the state lives in DWork 0 */
+
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, 1);
+    ssSetInputPortDirectFeedThrough(S, 0, 0);  /* y uses x only */
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, 1);
+
+    ssSetNumSampleTimes(S, 1);
+
+    ssSetNumDWork(S, 1);
+    ssSetDWorkWidth(S, 0, 1);
+    ssSetDWorkDataType(S, 0, SS_DOUBLE);
+    ssSetDWorkName(S, 0, "x");
+    ssSetDWorkUsageType(S, 0, SS_DWORK_USED_AS_DSTATE);
+
+    ssSetOperatingPointCompliance(S, USE_DEFAULT_OPERATING_POINT);
+    ssSetOptions(S, SS_OPTION_EXCEPTION_FREE_CODE);
+}
+
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, mxGetPr(TS_PARAM(S))[0]);
+    ssSetOffsetTime(S, 0, 0.0);
+}
+
+#define MDL_INITIALIZE_CONDITIONS
+#if defined(MDL_INITIALIZE_CONDITIONS)
+static void mdlInitializeConditions(SimStruct *S)
+{
+    real_T *x = (real_T *) ssGetDWork(S, 0);
+    x[0] = mxGetPr(X0_PARAM(S))[0];
+}
+#endif
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const real_T *x = (const real_T *) ssGetDWork(S, 0);
+    real_T       *y = ssGetOutputPortRealSignal(S, 0);
+    UNUSED_ARG(tid);
+    y[0] = x[0];
+}
+
+#define MDL_UPDATE
+#if defined(MDL_UPDATE)
+static void mdlUpdate(SimStruct *S, int_T tid)
+{
+    const real_T *u  = ssGetInputPortRealSignal(S, 0);
+    real_T       *x  = (real_T *) ssGetDWork(S, 0);
+    real_T        Ts = mxGetPr(TS_PARAM(S))[0];
+    UNUSED_ARG(tid);
+    x[0] += Ts * u[0];
+}
+#endif
+
+static void mdlTerminate(SimStruct *S)
+{
+    UNUSED_ARG(S);
+}
+
+#ifdef MATLAB_MEX_FILE
+#include "simulink.c"
+#else
+#include "cg_sfun.h"
+#endif</code></pre>
+
+<h3>C　sfun_lag.c：1 次遅れ（連続状態）</h3>
+
+<p>$T\,\dot{x} = u - x$、$y = x$ を解く。微分だけを書けば、積分はソルバーが行う。</p>
+
+<pre><code class="language-c">/* sfun_lag.c : first-order lag   T * dx/dt = u - x,   y = x
+ *   parameters: T (time constant > 0), x0 (initial state)      */
+#define S_FUNCTION_NAME  sfun_lag
+#define S_FUNCTION_LEVEL 2
+#include "simstruc.h"
+
+#define T_PARAM(S)  ssGetSFcnParam(S, 0)
+#define X0_PARAM(S) ssGetSFcnParam(S, 1)
+#define NUM_PARAMS  2
+
+#define MDL_CHECK_PARAMETERS
+#if defined(MDL_CHECK_PARAMETERS) &amp;&amp; defined(MATLAB_MEX_FILE)
+static int_T isRealScalar(const mxArray *p)
+{
+    return mxIsDouble(p) &amp;&amp; !mxIsComplex(p) &amp;&amp; mxGetNumberOfElements(p) == 1;
+}
+
+static void mdlCheckParameters(SimStruct *S)
+{
+    if (!isRealScalar(T_PARAM(S)) || mxGetPr(T_PARAM(S))[0] &lt;= 0.0) {
+        ssSetErrorStatus(S, "sfun_lag: T must be a positive scalar.");
+        return;
+    }
+    if (!isRealScalar(X0_PARAM(S))) {
+        ssSetErrorStatus(S, "sfun_lag: x0 must be a real scalar.");
+        return;
+    }
+}
+#endif
+
+static void mdlInitializeSizes(SimStruct *S)
+{
+    ssSetNumSFcnParams(S, NUM_PARAMS);
+#if defined(MATLAB_MEX_FILE)
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) return;
+    mdlCheckParameters(S);
+    if (ssGetErrorStatus(S) != NULL) return;
+#endif
+    ssSetSFcnParamTunable(S, 0, SS_PRM_SIM_ONLY_TUNABLE);  /* T  */
+    ssSetSFcnParamTunable(S, 1, SS_PRM_NOT_TUNABLE);       /* x0 */
+
+    ssSetNumContStates(S, 1);
+    ssSetNumDiscStates(S, 0);
+
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, 1);
+    ssSetInputPortDirectFeedThrough(S, 0, 0);  /* y uses x only */
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, 1);
+
+    ssSetNumSampleTimes(S, 1);
+    ssSetOperatingPointCompliance(S, USE_DEFAULT_OPERATING_POINT);
+    ssSetOptions(S, SS_OPTION_EXCEPTION_FREE_CODE);
+}
+
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, CONTINUOUS_SAMPLE_TIME);
+    ssSetOffsetTime(S, 0, 0.0);
+}
+
+#define MDL_INITIALIZE_CONDITIONS
+#if defined(MDL_INITIALIZE_CONDITIONS)
+static void mdlInitializeConditions(SimStruct *S)
+{
+    real_T *x = ssGetContStates(S);
+    x[0] = mxGetPr(X0_PARAM(S))[0];
+}
+#endif
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const real_T *x = ssGetContStates(S);
+    real_T       *y = ssGetOutputPortRealSignal(S, 0);
+    UNUSED_ARG(tid);
+    y[0] = x[0];
+}
+
+#define MDL_DERIVATIVES
+#if defined(MDL_DERIVATIVES)
+static void mdlDerivatives(SimStruct *S)
+{
+    const real_T *u  = ssGetInputPortRealSignal(S, 0);
+    const real_T *x  = ssGetContStates(S);
+    real_T       *dx = ssGetdX(S);
+    real_T        T  = mxGetPr(T_PARAM(S))[0];
+    dx[0] = (u[0] - x[0]) / T;
+}
+#endif
+
+static void mdlTerminate(SimStruct *S)
+{
+    UNUSED_ARG(S);
+}
+
+#ifdef MATLAB_MEX_FILE
+#include "simulink.c"
+#else
+#include "cg_sfun.h"
+#endif</code></pre>
+
+<h3>D　sfun_delayn.c：N サンプル遅延（PWork と後片付け）</h3>
+
+<p>
+$y_k = u_{k-N}$ を、長さ N のリングバッファで作る。
+数値だけなら幅 N の DWork でも作れる。ここでは確保と解放の流れを見るために、C の構造体を PWork に置く。
+PWork を使うので、オペレーティングポイントの保存は禁止と宣言する。
+</p>
+
+<pre><code class="language-c">/* sfun_delayn.c : N-sample delay   y[k] = u[k-N]
+ *   parameters: N (integer, 1..1e6), Ts (sample time > 0)
+ *   A C struct in PWork shows allocation in mdlStart and
+ *   release in mdlTerminate.                                     */
+#define S_FUNCTION_NAME  sfun_delayn
+#define S_FUNCTION_LEVEL 2
+#include &lt;stdlib.h&gt;
+#include &lt;math.h&gt;
+#include "simstruc.h"
+
+#define N_PARAM(S)  ssGetSFcnParam(S, 0)
+#define TS_PARAM(S) ssGetSFcnParam(S, 1)
+#define NUM_PARAMS  2
+
+typedef struct {
+    int_T   n;       /* buffer length = N                    */
+    int_T   head;    /* index of the oldest value = output   */
+    real_T *buf;     /* n values                             */
+} RingBuf;
+
+#define MDL_CHECK_PARAMETERS
+#if defined(MDL_CHECK_PARAMETERS) &amp;&amp; defined(MATLAB_MEX_FILE)
+static int_T isRealScalar(const mxArray *p)
+{
+    return mxIsDouble(p) &amp;&amp; !mxIsComplex(p) &amp;&amp; mxGetNumberOfElements(p) == 1;
+}
+
+static void mdlCheckParameters(SimStruct *S)
+{
+    real_T n;
+    if (!isRealScalar(N_PARAM(S))) {
+        ssSetErrorStatus(S, "sfun_delayn: N must be a real scalar.");
+        return;
+    }
+    n = mxGetPr(N_PARAM(S))[0];
+    if (n &lt; 1.0 || n &gt; 1.0e6 || n != floor(n)) {
+        ssSetErrorStatus(S, "sfun_delayn: N must be an integer in 1..1e6.");
+        return;
+    }
+    if (!isRealScalar(TS_PARAM(S)) || mxGetPr(TS_PARAM(S))[0] &lt;= 0.0) {
+        ssSetErrorStatus(S, "sfun_delayn: Ts must be a positive scalar.");
+        return;
+    }
+}
+#endif
+
+static void mdlInitializeSizes(SimStruct *S)
+{
+    ssSetNumSFcnParams(S, NUM_PARAMS);
+#if defined(MATLAB_MEX_FILE)
+    if (ssGetNumSFcnParams(S) != ssGetSFcnParamsCount(S)) return;
+    mdlCheckParameters(S);
+    if (ssGetErrorStatus(S) != NULL) return;
+#endif
+    ssSetSFcnParamTunable(S, 0, SS_PRM_NOT_TUNABLE);   /* N  */
+    ssSetSFcnParamTunable(S, 1, SS_PRM_NOT_TUNABLE);   /* Ts */
+
+    ssSetNumContStates(S, 0);
+    ssSetNumDiscStates(S, 0);
+
+    if (!ssSetNumInputPorts(S, 1)) return;
+    ssSetInputPortWidth(S, 0, 1);
+    ssSetInputPortDirectFeedThrough(S, 0, 0);  /* y is an old value */
+    ssSetInputPortRequiredContiguous(S, 0, 1);
+
+    if (!ssSetNumOutputPorts(S, 1)) return;
+    ssSetOutputPortWidth(S, 0, 1);
+
+    ssSetNumSampleTimes(S, 1);
+    ssSetNumPWork(S, 1);                       /* PWork[0] = RingBuf * */
+
+    ssSetOperatingPointCompliance(S, DISALLOW_OPERATING_POINT);
+    ssSetOptions(S, SS_OPTION_EXCEPTION_FREE_CODE);
+}
+
+static void mdlInitializeSampleTimes(SimStruct *S)
+{
+    ssSetSampleTime(S, 0, mxGetPr(TS_PARAM(S))[0]);
+    ssSetOffsetTime(S, 0, 0.0);
+}
+
+#define MDL_START
+#if defined(MDL_START)
+static void mdlStart(SimStruct *S)
+{
+    int_T    n  = (int_T) mxGetPr(N_PARAM(S))[0];
+    RingBuf *rb = (RingBuf *) calloc(1, sizeof(RingBuf));
+    if (rb == NULL) {
+        ssSetErrorStatus(S, "sfun_delayn: out of memory.");
+        return;
+    }
+    rb-&gt;buf = (real_T *) calloc((size_t) n, sizeof(real_T));
+    if (rb-&gt;buf == NULL) {
+        free(rb);
+        ssSetErrorStatus(S, "sfun_delayn: out of memory.");
+        return;
+    }
+    rb-&gt;n    = n;
+    rb-&gt;head = 0;
+    ssSetPWorkValue(S, 0, rb);
+}
+#endif
+
+#define MDL_INITIALIZE_CONDITIONS
+#if defined(MDL_INITIALIZE_CONDITIONS)
+static void mdlInitializeConditions(SimStruct *S)
+{
+    RingBuf *rb = (RingBuf *) ssGetPWorkValue(S, 0);
+    int_T    i;
+    if (rb == NULL) return;
+    for (i = 0; i &lt; rb-&gt;n; i++) {
+        rb-&gt;buf[i] = 0.0;
+    }
+    rb-&gt;head = 0;
+}
+#endif
+
+static void mdlOutputs(SimStruct *S, int_T tid)
+{
+    const RingBuf *rb = (const RingBuf *) ssGetPWorkValue(S, 0);
+    real_T        *y  = ssGetOutputPortRealSignal(S, 0);
+    UNUSED_ARG(tid);
+    y[0] = rb-&gt;buf[rb-&gt;head];                 /* value written N steps ago */
+}
+
+#define MDL_UPDATE
+#if defined(MDL_UPDATE)
+static void mdlUpdate(SimStruct *S, int_T tid)
+{
+    const real_T *u  = ssGetInputPortRealSignal(S, 0);
+    RingBuf      *rb = (RingBuf *) ssGetPWorkValue(S, 0);
+    UNUSED_ARG(tid);
+    rb-&gt;buf[rb-&gt;head] = u[0];                 /* overwrite the oldest value */
+    rb-&gt;head = (rb-&gt;head + 1) % rb-&gt;n;
+}
+#endif
+
+static void mdlTerminate(SimStruct *S)
+{
+    RingBuf *rb = (RingBuf *) ssGetPWorkValue(S, 0);
+    if (rb != NULL) {
+        free(rb-&gt;buf);
+        free(rb);
+        ssSetPWorkValue(S, 0, NULL);
+    }
+}
+
+#ifdef MATLAB_MEX_FILE
+#include "simulink.c"
+#else
+#include "cg_sfun.h"
+#endif</code></pre>
+
+<h3>4 つをビルドして試す</h3>
+
+<pre><code class="language-matlab">% run in the folder that holds the .c files
+mex sfun_gain.c
+mex sfun_dint.c
+mex sfun_lag.c
+mex sfun_delayn.c
+
+% Step -> sfun_lag (T = 0.5, x0 = 0) -> Scope
+mdl = 'try_lag';
+new_system(mdl); open_system(mdl);
+add_block('simulink/Sources/Step', [mdl '/Step']);
+add_block('simulink/User-Defined Functions/S-Function', [mdl '/Lag'], ...
+          'FunctionName', 'sfun_lag', 'Parameters', '0.5, 0');
+add_block('simulink/Sinks/Scope', [mdl '/Scope']);
+add_line(mdl, 'Step/1', 'Lag/1');
+add_line(mdl, 'Lag/1',  'Scope/1');
+set_param(mdl, 'StopTime', '5');
+sim(mdl);</code></pre>
+
+<table>
+  <tr><th class="mb-rowlabel">例</th><th>Parameters 欄の書き方</th><th>確かめること</th></tr>
+  <tr><td class="mb-rowlabel"><code>sfun_gain</code></td><td><code>2.5</code></td><td>出力が入力の 2.5 倍になる。ベクトル入力でも動く</td></tr>
+  <tr><td class="mb-rowlabel"><code>sfun_dint</code></td><td><code>0.1, 0</code></td><td>定数 1 を入れると、0.1 秒ごとに 0.1 ずつ増える階段になる</td></tr>
+  <tr><td class="mb-rowlabel"><code>sfun_lag</code></td><td><code>0.5, 0</code></td><td>ステップ入力に対し、0.5 秒で約 63% に達する</td></tr>
+  <tr><td class="mb-rowlabel"><code>sfun_delayn</code></td><td><code>5, 0.1</code></td><td>入力が 0.5 秒（5 サンプル）遅れて出る</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="debug">デバッグと落とし穴</h2>
+
+<p>S-Function は MATLAB と同じプロセスで動く。範囲外アクセスなどの誤りは、MATLAB ごと落とすことがある。モデルは保存してから試す。</p>
+
+<table>
+  <tr><th class="mb-rowlabel">症状</th><th>よくある原因</th><th>対策</th></tr>
+  <tr><td class="mb-rowlabel">MATLAB が落ちる</td><td>ポート数より先に属性を設定した。幅を超えて読み書きした。NULL を参照した</td><td>数を先に設定する。幅は <code>ssGetInputPortWidth</code> などで取る</td></tr>
+  <tr><td class="mb-rowlabel">パラメータ数のエラー</td><td><code>ssSetNumSFcnParams</code> とダイアログの個数が違う</td><td>カンマ区切りの個数を合わせる</td></tr>
+  <tr><td class="mb-rowlabel">代数ループの警告</td><td>使っていない入力を直接フィードスルーと宣言した</td><td>出力が u を読まないなら 0 にする</td></tr>
+  <tr><td class="mb-rowlabel">2 個置くと値が混ざる</td><td><code>static</code> 変数に状態を置いた</td><td>DWork などのワークベクトルに移す</td></tr>
+  <tr><td class="mb-rowlabel">前回の値が残る</td><td>MEX がメモリに残り、<code>static</code> 変数も残った</td><td>初期値は <code>mdlInitializeConditions</code> で毎回入れる</td></tr>
+  <tr><td class="mb-rowlabel">エラー文が化ける</td><td><code>ssSetErrorStatus</code> にローカル配列を渡した</td><td><code>static</code> 配列か文字列リテラルにする</td></tr>
+  <tr><td class="mb-rowlabel"><code>mdlUpdate</code> が呼ばれない</td><td>離散状態がなく、直接フィードスルーがある</td><td><code>ssSetNumDiscStates</code> で離散状態を宣言する</td></tr>
+  <tr><td class="mb-rowlabel">状態が更新されすぎる</td><td><code>mdlOutputs</code> の中で状態を書き換えた</td><td>更新は <code>mdlUpdate</code> に移す</td></tr>
+  <tr><td class="mb-rowlabel">終了時に落ちる</td><td>確保していない PWork を解放した</td><td>NULL を確かめてから解放する</td></tr>
+  <tr><td class="mb-rowlabel">再ビルドが反映されない</td><td>古い MEX が読み込まれたまま</td><td>モデルを閉じ、<code>clear mex</code> してからビルドする</td></tr>
+</table>
+
+<h3>調べる道具</h3>
+
+<pre><code class="language-matlab">mex -g sfun_gain.c                                   % build with debug symbols
+clear mex                                            % unload MEX files before rebuilding
+set_param('try_sfun', 'ArrayBoundsChecking', 'error') % detect writes outside the arrays</code></pre>
+
+<ul>
+  <li><code>mex -g</code> でビルドし、MATLAB のプロセスに C デバッガ（Visual Studio、Xcode、gdb など）を接続すると、コールバックにブレークポイントを置ける</li>
+  <li>手早く値を見るなら <code>ssPrintf("t=%g u=%g\n", ssGetT(S), u[0]);</code> のように表示する</li>
+  <li><code>ArrayBoundsChecking</code> は <code>'none'</code>、<code>'warning'</code>、<code>'error'</code> から選ぶ。開発中は <code>'error'</code> にしておくと範囲外の書き込みが見つかる</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="reference">一覧：コールバックとマクロ</h2>
+
+<h3>コールバック</h3>
+
+<p>
+「MEX のみ」は、<code>#if defined(MATLAB_MEX_FILE)</code> の中に書くもの（シミュレーション専用）を表す。
+名前は MathWorks の各リファレンスページへのリンクである。
+</p>
+
+<table>
+  <tr><th class="mb-rowlabel">コールバック ／ 有効化マクロ</th><th>区分</th><th>呼ばれる時</th></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlinitializesizes.html"><code>mdlInitializeSizes</code></a></td><td>必須</td><td>名前の適用時、コンパイル時など。形を宣言する</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlinitializesampletimes.html"><code>mdlInitializeSampleTimes</code></a></td><td>必須</td><td>初期化中。サンプル時間を登録する</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdloutputs.html"><code>mdlOutputs</code></a></td><td>必須</td><td>毎ステップ（マイナーステップを含む）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlterminate.html"><code>mdlTerminate</code></a></td><td>必須</td><td>シミュレーション終了時</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlcheckparameters.html"><code>mdlCheckParameters</code></a><br><code>MDL_CHECK_PARAMETERS</code></td><td>任意・MEX のみ</td><td>実行中のパラメータ変更時。開始時は自分で呼ぶ</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlprocessparameters.html"><code>mdlProcessParameters</code></a><br><code>MDL_PROCESS_PARAMETERS</code></td><td>任意・シミュレーション専用</td><td>検査に通った後、ループの先頭</td></tr>
+  <tr><td class="mb-rowlabel"><code>mdlSetInputPortFrameData</code></td><td>任意</td><td>初期化の伝播段階。フレーム信号の可否</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetinputportwidth.html"><code>mdlSetInputPortWidth</code></a><br><code>MDL_SET_INPUT_PORT_WIDTH</code></td><td>任意・MEX のみ</td><td>動的な入力幅の候補が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoutputportwidth.html"><code>mdlSetOutputPortWidth</code></a><br><code>MDL_SET_OUTPUT_PORT_WIDTH</code></td><td>任意・MEX のみ</td><td>動的な出力幅の候補が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetinputportdimensioninfo.html"><code>mdlSetInputPortDimensionInfo</code></a><br><code>MDL_SET_INPUT_PORT_DIMENSION_INFO</code></td><td>任意・MEX のみ</td><td>動的な入力次元の候補が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoutputportdimensioninfo.html"><code>mdlSetOutputPortDimensionInfo</code></a><br><code>MDL_SET_OUTPUT_PORT_DIMENSION_INFO</code></td><td>任意・MEX のみ</td><td>動的な出力次元の候補が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetdefaultportdimensioninfo.html"><code>mdlSetDefaultPortDimensionInfo</code></a><br><code>MDL_SET_DEFAULT_PORT_DIMENSION_INFO</code></td><td>任意・MEX のみ</td><td>接続から次元が決まらないとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetinputportsampletime.html"><code>mdlSetInputPortSampleTime</code></a><br><code>MDL_SET_INPUT_PORT_SAMPLE_TIME</code></td><td>任意・MEX のみ</td><td>継承する入力のサンプル時間が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoutputportsampletime.html"><code>mdlSetOutputPortSampleTime</code></a><br><code>MDL_SET_OUTPUT_PORT_SAMPLE_TIME</code></td><td>任意・MEX のみ</td><td>継承する出力のサンプル時間が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetinputportdatatype.html"><code>mdlSetInputPortDataType</code></a><br><code>MDL_SET_INPUT_PORT_DATA_TYPE</code></td><td>任意・MEX のみ</td><td>継承する入力の型が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoutputportdatatype.html"><code>mdlSetOutputPortDataType</code></a><br><code>MDL_SET_OUTPUT_PORT_DATA_TYPE</code></td><td>任意・MEX のみ</td><td>継承する出力の型が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetdefaultportdatatypes.html"><code>mdlSetDefaultPortDataTypes</code></a><br><code>MDL_SET_DEFAULT_PORT_DATA_TYPES</code></td><td>任意・MEX のみ</td><td>接続から型が決まらないとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetinputportcomplexsignal.html"><code>mdlSetInputPortComplexSignal</code></a><br><code>MDL_SET_INPUT_PORT_COMPLEX_SIGNAL</code></td><td>任意・MEX のみ</td><td>入力の実数・複素数が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoutputportcomplexsignal.html"><code>mdlSetOutputPortComplexSignal</code></a><br><code>MDL_SET_OUTPUT_PORT_COMPLEX_SIGNAL</code></td><td>任意・MEX のみ</td><td>出力の実数・複素数が来たとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetdefaultportcomplexsignals.html"><code>mdlSetDefaultPortComplexSignals</code></a><br><code>MDL_SET_DEFAULT_PORT_COMPLEX_SIGNALS</code></td><td>任意・MEX のみ</td><td>接続から決まらないとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetworkwidths.html"><code>mdlSetWorkWidths</code></a><br><code>MDL_SET_WORK_WIDTHS</code></td><td>任意・MEX のみ</td><td>幅とサンプル時間が決まった後</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetupruntimeresources.html"><code>mdlSetupRuntimeResources</code></a><br><code>MDL_SETUP_RUNTIME_RESOURCES</code></td><td>任意</td><td>コンパイルの最後に 1 回（R2016b 以降）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlstart.html"><code>mdlStart</code></a><br><code>MDL_START</code></td><td>任意</td><td>各シミュレーションの開始時</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlinitializeconditions.html"><code>mdlInitializeConditions</code></a><br><code>MDL_INITIALIZE_CONDITIONS</code></td><td>任意</td><td>開始時と、リセット付きイネーブルの再開時</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlgettimeofnextvarhit.html"><code>mdlGetTimeOfNextVarHit</code></a><br><code>MDL_GET_TIME_OF_NEXT_VAR_HIT</code></td><td>任意</td><td>可変サンプル時間の実行時刻（メジャーステップ）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlupdate.html"><code>mdlUpdate</code></a><br><code>MDL_UPDATE</code></td><td>任意</td><td>メジャーステップごと</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlderivatives.html"><code>mdlDerivatives</code></a><br><code>MDL_DERIVATIVES</code></td><td>任意</td><td>積分中（マイナーステップを含む）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlzerocrossings.html"><code>mdlZeroCrossings</code></a><br><code>MDL_ZERO_CROSSINGS</code></td><td>任意</td><td>ゼロクロッシングの検出中</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlenable.html"><code>mdlEnable</code></a><br><code>MDL_ENABLE</code></td><td>任意</td><td>イネーブルサブシステムが無効から有効になったとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdldisable.html"><code>mdlDisable</code></a><br><code>MDL_DISABLE</code></td><td>任意</td><td>イネーブルサブシステムが有効から無効になったとき</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlcleanupruntimeresources.html"><code>mdlCleanupRuntimeResources</code></a><br><code>MDL_CLEANUP_RUNTIME_RESOURCES</code></td><td>Setup と対</td><td>Fast Restart の解除時、ブロック削除時など</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlgetoperatingpoint.html"><code>mdlGetOperatingPoint</code></a></td><td>任意</td><td>オペレーティングポイントの保存時（独自保存のとき必須）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlsetoperatingpoint.html"><code>mdlSetOperatingPoint</code></a><br><code>MDL_OPERATING_POINT</code></td><td>任意</td><td>オペレーティングポイントの復元時（独自保存のとき必須）</td></tr>
+  <tr><td class="mb-rowlabel"><a href="https://www.mathworks.com/help/simulink/sfg/mdlrtw.html"><code>mdlRTW</code></a><br><code>MDL_RTW</code></td><td>任意・MEX のみ</td><td>Simulink Coder が model.rtw を作るとき</td></tr>
+</table>
+
+<p><code>mdlSetInputPortFrameData</code> のリファレンスページは確認できなかったため、有効化マクロ名を載せていない。</p>
+
+<h3>SimStruct マクロ（この資料で扱ったもの）</h3>
+
+<table>
+  <tr><th class="mb-rowlabel">分類</th><th>マクロ</th><th>節</th></tr>
+  <tr><td class="mb-rowlabel">パラメータ</td><td><code>ssSetNumSFcnParams</code>、<code>ssGetNumSFcnParams</code>、<code>ssGetSFcnParamsCount</code>、<code>ssGetSFcnParam</code>、<code>ssSetSFcnParamTunable</code>、<code>ssRegAllTunableParamsAsRunTimeParams</code></td><td><a href="#params">パラメータ</a></td></tr>
+  <tr><td class="mb-rowlabel">ポートの宣言</td><td><code>ssSetNumInputPorts</code>、<code>ssSetInputPortWidth</code>、<code>ssSetInputPortMatrixDimensions</code>、<code>ssSetInputPortDimensionInfo</code>、<code>ssSetInputPortDataType</code>、<code>ssSetInputPortComplexSignal</code>、<code>ssSetInputPortDirectFeedThrough</code>、<code>ssSetInputPortRequiredContiguous</code>、<code>ssSetInputPortOverWritable</code>（出力側も同名の Output 版）</td><td><a href="#ports">入出力ポート</a></td></tr>
+  <tr><td class="mb-rowlabel">ポートの読み書き</td><td><code>ssGetInputPortWidth</code>、<code>ssGetInputPortRealSignal</code>、<code>ssGetInputPortSignal</code>、<code>ssGetOutputPortWidth</code>、<code>ssGetOutputPortRealSignal</code>、<code>ssGetOutputPortSignal</code>、<code>ssGetInputPortRealSignalPtrs</code>、<code>ssGetInputPortSignalPtrs</code></td><td><a href="#ports">入出力ポート</a></td></tr>
+  <tr><td class="mb-rowlabel">サンプル時間</td><td><code>ssSetNumSampleTimes</code>、<code>ssSetSampleTime</code>、<code>ssSetOffsetTime</code>、<code>ssSetInputPortSampleTime</code>、<code>ssSetOutputPortSampleTime</code>、<code>ssSetTNext</code>、<code>ssSetModelReferenceSampleTimeDefaultInheritance</code></td><td><a href="#sampletime">サンプル時間</a></td></tr>
+  <tr><td class="mb-rowlabel">時刻とステップ</td><td><code>ssGetT</code>、<code>ssGetTaskTime</code>、<code>ssIsSampleHit</code>、<code>ssIsSpecialSampleHit</code>、<code>ssIsContinuousTask</code>、<code>ssIsMajorTimeStep</code>、<code>ssIsMinorTimeStep</code>、<code>ssIsModeUpdateTimeStep</code></td><td><a href="#sampletime">サンプル時間</a></td></tr>
+  <tr><td class="mb-rowlabel">状態</td><td><code>ssSetNumContStates</code>、<code>ssGetContStates</code>、<code>ssGetdX</code>、<code>ssSetNumDiscStates</code>、<code>ssGetRealDiscStates</code>、<code>ssIsFirstInitCond</code></td><td><a href="#states">状態</a></td></tr>
+  <tr><td class="mb-rowlabel">ワーク</td><td><code>ssSetNumDWork</code>、<code>ssSetDWorkWidth</code>、<code>ssSetDWorkDataType</code>、<code>ssSetDWorkName</code>、<code>ssSetDWorkComplexSignal</code>、<code>ssSetDWorkUsageType</code>、<code>ssGetDWork</code>、<code>ssSetNumRWork</code>、<code>ssGetRWork</code>、<code>ssSetNumIWork</code>、<code>ssGetIWork</code>、<code>ssSetNumPWork</code>、<code>ssGetPWork</code>、<code>ssGetPWorkValue</code>、<code>ssSetPWorkValue</code></td><td><a href="#work">ワークベクトル</a></td></tr>
+  <tr><td class="mb-rowlabel">ゼロクロッシング</td><td><code>ssSetNumNonsampledZCs</code>、<code>ssGetNonsampledZCs</code>、<code>ssSetNumModes</code>、<code>ssGetModeVector</code></td><td><a href="#zc">ゼロクロッシング</a></td></tr>
+  <tr><td class="mb-rowlabel">エラーと表示</td><td><code>ssSetErrorStatus</code>、<code>ssGetErrorStatus</code>、<code>ssSetLocalErrorStatus</code>、<code>ssWarning</code>、<code>ssPrintf</code></td><td><a href="#errors">エラー処理</a></td></tr>
+  <tr><td class="mb-rowlabel">動作の宣言</td><td><code>ssSetOptions</code>、<code>ssSetOperatingPointCompliance</code></td><td><a href="#errors">エラー処理</a></td></tr>
+  <tr><td class="mb-rowlabel">その他</td><td><code>UNUSED_ARG</code>、<code>ssGetPath</code>、<code>DYNAMICALLY_SIZED</code>、<code>DYNAMICALLY_TYPED</code></td><td></td></tr>
+</table>
+
+<p>
+<code>ssSetModelReferenceSampleTimeDefaultInheritance(S)</code> は、モデル参照の中でサンプル時間の継承を既定の規則に任せる宣言で、<code>mdlInitializeSampleTimes</code> で呼ぶ。
+<code>ssGetPath(S)</code> はモデル内のブロックのパスを返す。
+</p>
+
+<!-- ============================================================ -->
+<h2 id="codegen">補足：コード生成との関係と検証範囲</h2>
+
+<h3>コード生成</h3>
+
+<ul>
+  <li>ファイル末尾のトレーラは、シミュレーションでは <code>simulink.c</code> を、コード生成（Simulink Coder）では <code>cg_sfun.h</code> を取り込む。ビルドの種類に応じて <code>MATLAB_MEX_FILE</code>、<code>RT</code>、<code>NRT</code> のどれかが定義される</li>
+  <li><code>#if defined(MATLAB_MEX_FILE)</code> の中に書いたコールバックは、生成コードでは使われない。<code>mdlProcessParameters</code> も Simulink Coder は呼ばない</li>
+  <li>C ソースをそのまま生成コードと一緒にコンパイルする方法（非インライン）と、TLC ファイルで生成コードを書き直す方法（インライン）がある。<code>mdlRTW</code> は、パラメータなどを <code>ssWriteRTWParameters</code> などで model.rtw に書き出し、TLC から使えるようにする</li>
+  <li><code>ssPrintf</code> と <code>ssWarning</code> は、生成コードでは <code>printf</code> になるか、何もしない</li>
+  <li>生成コードでも調整したいパラメータは、ランタイムパラメータとして登録する（<a href="#params">パラメータ</a>）</li>
+</ul>
+
+<h3>この資料の検証範囲</h3>
+
+<ul>
+  <li>仕様の記述は、MathWorks のドキュメント（R2026b 版、2026 年 12 月に閲覧）で確認した。各節の内容の出典は次節に示す</li>
+  <li>初期化とループの順序（fig.7、fig.8）は、MathWorks の Model Initialization 図と Simulation Loop 図に基づく</li>
+  <li>C と MATLAB のコード例は、この資料のために作成したものである。作成環境に MATLAB がないため、<code>mex</code> によるビルドとシミュレーションでの動作は確認していない</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="sources">出典</h2>
+
+<ul>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/what-is-an-s-function.html">What Is an S-Function?</a>：定義、3 つの式</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/s-function-concepts.html">S-Function Concepts</a>：直接フィードスルー、動的サイズ、サンプル時間の組</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/templates-for-c-s-functions.html">Templates for C S-Functions</a>：ファイルの構成、必須コールバック、トレーラ</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/example-of-a-basic-c-mex-s-function.html">Basic C MEX S-Function</a>：timestwo の例、ビルドと配置</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/how-the-simulink-engine-interacts-with-c-s-functions.html">How the Simulink Engine Interacts with C S-Functions</a>：初期化とループの順序</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/input-and-output-ports.html">Input and Output Ports</a>：ポートの宣言と動的なポート</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sample-times.html">Specify S-Function Sample Times</a>：サンプル時間、マルチレート、ポート単位</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/how-to-use-dwork-vectors.html">How to Use DWork Vectors</a>、<a href="https://www.mathworks.com/help/simulink/sfg/elementary-work-vectors.html">Elementary Work Vectors</a>：ワークベクトル</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/error-handling.html">Handle Errors in S-Functions</a>：エラー処理、例外を使わないコード、配列の範囲検査</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sssetoptions.html">ssSetOptions</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ss_option_call_terminate_on_exit.html">SS_OPTION_CALL_TERMINATE_ON_EXIT</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ss_option_exception_free_code.html">SS_OPTION_EXCEPTION_FREE_CODE</a>：オプション</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sssetoperatingpointcompliance.html">ssSetOperatingPointCompliance</a>：オペレーティングポイント</li>
+  <li><a href="https://www.mathworks.com/help/simulink/ug/fast-restart-workflow.html">Get Started with Fast Restart</a>：Fast Restart での呼び出し回数</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/ssgetinputportrealsignalptrs.html">ssGetInputPortRealSignalPtrs</a>、<a href="https://www.mathworks.com/help/simulink/sfg/sssetinputportrequiredcontiguous.html">ssSetInputPortRequiredContiguous</a>：R2026a 以降の連続入力</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sssetinputportdatatype.html">ssSetInputPortDataType</a>：データ型 ID</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sssetsfcnparamtunable.html">ssSetSFcnParamTunable</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ssregalltunableparamsasruntimeparams.html">ssRegAllTunableParamsAsRunTimeParams</a>：調整可能なパラメータ</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/ssissamplehit.html">ssIsSampleHit</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ssgettasktime.html">ssGetTaskTime</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ssgett.html">ssGetT</a>：時刻</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/ssgetmodevector.html">ssGetModeVector</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ssgetnonsampledzcs.html">ssGetNonsampledZCs</a>：ゼロクロッシングとモード</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/sssetnumpwork.html">ssSetNumPWork</a>、<a href="https://www.mathworks.com/help/simulink/sfg/ssgetpwork.html">ssGetPWork</a>：PWork</li>
+  <li><a href="https://www.mathworks.com/help/simulink/sfg/c-mex-s-function-examples.html">C MEX S-Function Examples</a>：テンプレートと例のソースの場所</li>
+  <li><a href="https://www.mathworks.com/help/matlab/ref/mexext.html">mexext</a>、<a href="https://www.mathworks.com/help/matlab/matlab_external/build-an-executable-mex-file.html">Build C MEX Function</a>：MEX ファイルの拡張子とビルド</li>
+</ul>
+<p>いずれも MathWorks のドキュメント（R2026b 版）。コールバックごとのページは<a href="#reference">一覧</a>からリンクした。</p>
+
+</main><!-- /.mb-main -->
+
+<aside class="mb-glossary" aria-labelledby="glossary-title">
+  <h2 id="glossary-title">用語リスト</h2>
+  <dl>
+    <dt>Simulink エンジン</dt>
+    <dd>モデルを解釈し、各ブロックのコールバックを決まった順に呼んでシミュレーションを進める本体。</dd>
+    <dt>コールバック</dt>
+    <dd>エンジンが決まった時点で呼ぶ、決まった名前の関数。S-Function では mdl で始まる。</dd>
+    <dt>MEX ファイル</dt>
+    <dd>C などで書き mex でコンパイルした、MATLAB が実行時に読み込むプログラム。拡張子は環境ごとに違う。</dd>
+    <dt>SimStruct</dt>
+    <dd>ブロック 1 個分の情報（ポート、状態、パラメータなど）を持つ構造体。コールバックは引数 S で受け取る。</dd>
+    <dt>ソルバー</dt>
+    <dd>連続状態の微分方程式を数値的に解いて時刻を進める仕組み。固定ステップと可変ステップがある。</dd>
+    <dt>メジャー時間ステップ</dt>
+    <dd>結果を確定させる時刻。出力の確定や離散状態の更新が行われる。</dd>
+    <dt>マイナー時間ステップ</dt>
+    <dd>ソルバーが積分の途中で関数を評価する時刻。値は確定しない。</dd>
+    <dt>サンプル時間</dt>
+    <dd>ブロックを実行する時刻を表す [周期, オフセット] の組。</dd>
+    <dt>タスク ID（tid）</dt>
+    <dd>マルチレートのとき、いまどのサンプル時間のタスクを実行中かを表す番号。</dd>
+    <dt>直接フィードスルー</dt>
+    <dd>入力のいまの値を使って出力を計算すること。</dd>
+    <dt>代数ループ</dt>
+    <dd>直接フィードスルーのブロックが遅れなしで輪になり、入力と出力が互いを必要とする状態。</dd>
+    <dt>動的サイズ</dt>
+    <dd>幅などを DYNAMICALLY_SIZED とし、接続される信号から実行前に決めてもらうこと。</dd>
+    <dt>連続メモリ</dt>
+    <dd>配列の要素がメモリ上で隣り合って並んでいること。R2026a 以降の入力はすべてこの形。</dd>
+    <dt>ワークベクトル</dt>
+    <dd>ブロックごとにエンジンが確保する作業用メモリ。DWork、RWork、IWork、PWork、モードなど。</dd>
+    <dt>ゼロクロッシング</dt>
+    <dd>信号の符号が変わる点。可変ステップソルバーはその時刻を探してステップを置く。</dd>
+    <dt>Fast Restart</dt>
+    <dd>モデルを再コンパイルせずにシミュレーションを繰り返す機能。</dd>
+    <dt>オペレーティングポイント</dt>
+    <dd>ある時刻のモデルの状態一式。保存して後でその時刻から再開できる。</dd>
+  </dl>
+</aside>
+
+</div><!-- /.mb-wrap -->
+
+<footer class="mb-footer">C で手書きする Simulink S-Function 入門 ／ 2026-12-18</footer>
+
+</div>
+</body>
+</html>
